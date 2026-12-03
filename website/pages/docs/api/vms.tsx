@@ -10,6 +10,7 @@ const toc: TocItem[] = [
   { id: "the-session-object", text: "The Session object" },
   { id: "get-v1-vms", text: "List VMs" },
   { id: "get-v1-vms-id", text: "Get VM" },
+  { id: "patch-v1-vms-id", text: "Update VM" },
   { id: "delete-v1-vms-id", text: "Delete VM" },
   { id: "get-v1-vms-id-sessions", text: "List sessions" },
   { id: "post-v1-vms-id-sessions", text: "Create session" },
@@ -38,9 +39,8 @@ export async function getStaticProps() {
 }
 
 // Cross-referenced against src/api/types.rs (VmObject, SessionObject) and
-// src/api/handlers.rs on the arker-blast host. There is no GET-by-id endpoint
-// for a single session (only list/create/delete) and no query filtering on
-// GET /v1/vms, both match the real router exactly, not arker.ai's fuller set.
+// src/api/handlers.rs. There is no query filtering on GET /v1/vms. Getting
+// one session is on the Sessions page.
 export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
   return (
     <>
@@ -64,6 +64,13 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
           path="/v1/vms/{id}"
           note="get a VM"
           href="#get-v1-vms-id"
+        />
+        <Endpoint
+          as="div"
+          method="PATCH"
+          path="/v1/vms/{id}"
+          note="update a VM (refused)"
+          href="#patch-v1-vms-id"
         />
         <Endpoint
           as="div"
@@ -103,11 +110,13 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
             The VM&apos;s name, if one was given at fork time.
           </Field>
           <Field name="state" type='"running" | "idle"'>
-            Lifecycle state. A run against an idle VM auto-resumes it.
+            <code>running</code> while a run, a sync or a terminal uses the VM,
+            <code>idle</code> otherwise. A run against an idle VM auto-resumes
+            it.
           </Field>
-          <Field name="provider, region" type="String">
-            Where this VM runs, from the worker&apos;s own{" "}
-            <code>[worker]</code> config.
+          <Field name="provider, region" type="null">
+            Always <code>null</code>: a control plane serving the VM fills in
+            its own.
           </Field>
           <Field name="platform" type="String">
             The backend&apos;s platform identifier for this VM.
@@ -120,9 +129,9 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
 
         <h2 id="the-session-object">The Session object</h2>
         <p>
-          A session is a persistent shell whose working directory and
-          environment survive across runs. A VM gets a default session the
-          first time it runs a command without an explicit{" "}
+          A session is a starting directory and an environment for runs,
+          not a shell: each run is a shell of its own. Every VM has session{" "}
+          <code>0</code>, which runs use without an explicit{" "}
           <code>session_id</code>; open more with{" "}
           <a href="#post-v1-vms-id-sessions" className="link">
             create session
@@ -141,7 +150,7 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
             Lifecycle state.
           </Field>
           <Field name="cwd" type="String">
-            Current working directory.
+            The directory its runs start in.
           </Field>
           <Field name="env" type="Object | null">
             Environment-variable overrides for the session, if any were set.
@@ -178,11 +187,27 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
 
         <Endpoint
           as="h2"
+          method="PATCH"
+          path="/v1/vms/{id}"
+          title="Update VM"
+        />
+        <p>
+          A VM stays as it was forked: this is refused with 422{" "}
+          <code>unsupported_operation</code> (feature <code>resize</code>{" "}
+          when the body has <code>resources</code>, else{" "}
+          <code>vm_update</code>), or 404 for a VM that doesn&apos;t exist.
+        </p>
+
+        <Endpoint
+          as="h2"
           method="DELETE"
           path="/v1/vms/{id}"
           title="Delete VM"
         />
-        <p>Delete a VM and release its resources.</p>
+        <p>
+          Delete a VM and release its resources. Runs still in flight are
+          ended first, as <code>failed</code> with exit code <code>-1</code>.
+        </p>
         <h3>Response</h3>
         <Fields>
           <Field name="deleted" type="Bool">
@@ -226,7 +251,8 @@ export default function ApiVmsPage({ highlighted }: { highlighted: string[] }) {
         <h3>Request</h3>
         <Fields>
           <Field name="cwd" type="String">
-            Starting working directory. Defaults to <code>/</code>.
+            Starting working directory. Defaults to the image&apos;s working
+            directory.
           </Field>
           <Field name="env" type="Object">
             Environment-variable overrides for the session.
