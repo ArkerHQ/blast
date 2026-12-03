@@ -270,6 +270,9 @@ impl SnapshotStore {
     async fn ensure_local_mode(&self, vm_id: &str) -> Result<PathBuf> {
         check_vm_id(vm_id)?;
         let dir = self.snap_dir(vm_id);
+        if self.holds_unstored_snapshot(vm_id).await? {
+            return Ok(dir);
+        }
         let staging = self
             .snapshots_dir()
             .join(format!(".restore-{vm_id}-{}", ulid::Ulid::new()));
@@ -335,11 +338,24 @@ impl SnapshotStore {
         }
     }
 
-    /// Called before the local snapshot is rewritten, so it is no longer
-    /// taken for the stored generation it was restored from.
+    /// Called before the local snapshot is rewritten, so it is taken neither
+    /// for the stored generation it was restored from nor for a complete
+    /// snapshot until the rewrite writes its backend tag again.
     pub async fn invalidate_local_generation(&self, vm_id: &str) -> Result<()> {
         check_vm_id(vm_id)?;
-        remove_file_if_exists(&self.snap_dir(vm_id).join(LOCAL_GENERATION_FILE)).await
+        let dir = self.snap_dir(vm_id);
+        remove_file_if_exists(&dir.join(LOCAL_GENERATION_FILE)).await?;
+        remove_file_if_exists(&dir.join(BACKEND_TAG_FILE)).await
+    }
+
+    /// A complete local snapshot that is no stored generation: this worker
+    /// suspended the VM and has not stored that snapshot yet. It is newer
+    /// than anything in storage and is the only copy of the VM's state.
+    async fn holds_unstored_snapshot(&self, vm_id: &str) -> Result<bool> {
+        let dir = self.snap_dir(vm_id);
+        Ok(fs::try_exists(dir.join(BACKEND_TAG_FILE)).await?
+            && fs::try_exists(dir.join(MANIFEST_FILE)).await?
+            && self.local_generation(vm_id).await?.is_none())
     }
 
     /// The snapshot a VM would resume from, locally or in storage; `None`

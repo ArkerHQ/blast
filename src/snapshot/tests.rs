@@ -363,9 +363,41 @@ async fn ensure_local_reuses_the_selected_generation_it_restored() {
     assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
     assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"memory");
 
-    // A rewritten local snapshot is no longer taken for that generation.
+    // A local snapshot being rewritten is neither that generation nor complete.
     store.invalidate_local_generation("vm_a").await.unwrap();
     assert!(store.ensure_local("vm_a").await.is_err());
+}
+
+#[tokio::test]
+async fn ensure_local_resumes_a_suspend_whose_store_failed() {
+    let data = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let store = SnapshotStore::with_shared_storage(
+        data.path(),
+        Storage::Dir(storage.path().to_owned()),
+        true,
+    );
+    let dir = store.snap_dir("vm_a");
+    fs::create_dir_all(&dir).await.unwrap();
+    fs::write(dir.join("memory.bin"), b"stored").await.unwrap();
+    store.write_backend_tag("vm_a", "docker").await.unwrap();
+    store.write_manifest(&manifest("vm_a")).await.unwrap();
+
+    // Never stored: the local snapshot is the VM's only copy.
+    assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
+
+    store.persist("vm_a").await.unwrap();
+    store.release_local_snapshot("vm_a").await.unwrap();
+    store.ensure_local("vm_a").await.unwrap();
+
+    // A later suspend rewrites the restored copy and its store fails: the
+    // newer local snapshot is resumed, not the older stored generation.
+    store.invalidate_local_generation("vm_a").await.unwrap();
+    fs::write(dir.join("memory.bin"), b"newer").await.unwrap();
+    store.write_backend_tag("vm_a", "docker").await.unwrap();
+    store.write_manifest(&manifest("vm_a")).await.unwrap();
+    assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
+    assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"newer");
 }
 
 #[cfg(unix)]
