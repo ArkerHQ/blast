@@ -9,6 +9,7 @@ const toc: TocItem[] = [
   { id: "operations", text: "Operations" },
   { id: "authentication", text: "Authentication" },
   { id: "errors", text: "Errors" },
+  { id: "refused-operations", text: "Refused operations" },
 ];
 
 const BLOCKS = [
@@ -21,8 +22,14 @@ const BLOCKS = [
   {
     lang: "json",
     code: `{
-  "code": 404,
-  "message": "VM not found: vm_abc123"
+  "error": {
+    "code": "not_found",
+    "message": "The vm was not found.",
+    "details": { "resource": "vm" },
+    "timestamp": "2026-10-12T12:00:00Z",
+    "request_id": "req_01J...",
+    "request": { "kind": "matched", "operation_id": "getVm" }
+  }
 }`,
   },
 ];
@@ -31,10 +38,8 @@ export async function getStaticProps() {
   return { props: { highlighted: await highlightBlocks(BLOCKS) } };
 }
 
-// Adapted from arker.ai/docs's API overview (cloudflare/src/content/docs/api/overview.mdx),
-// rewritten to describe BLAST's actual scope rather than Arker's: fork, run,
-// sync, sessions, and the automatic lifecycle, not multi-tenant orgs,
-// billing, GPUs, filesystems, or policies.
+// BLAST's actual scope: fork, run, sync, sessions, and the automatic
+// lifecycle, not multi-tenant orgs, billing, GPUs, filesystems, or policies.
 export default function ApiOverviewPage({ highlighted }: { highlighted: string[] }) {
   return (
     <>
@@ -82,6 +87,13 @@ export default function ApiOverviewPage({ highlighted }: { highlighted: string[]
         />
         <Endpoint
           as="div"
+          method="PATCH"
+          path="/v1/vms/{id}"
+          note="update a VM (refused)"
+          href="/docs/api/vms#patch-v1-vms-id"
+        />
+        <Endpoint
+          as="div"
           method="DELETE"
           path="/v1/vms/{id}"
           note="delete a VM"
@@ -97,9 +109,23 @@ export default function ApiOverviewPage({ highlighted }: { highlighted: string[]
         <Endpoint
           as="div"
           method="GET"
+          path="/v1/vms/{id}/runs"
+          note="list runs"
+          href="/docs/api/runs#get-v1-vms-id-runs"
+        />
+        <Endpoint
+          as="div"
+          method="GET"
           path="/v1/vms/{id}/runs/{run_id}"
           note="poll a run"
           href="/docs/api/runs#get-v1-vms-id-runs-run-id"
+        />
+        <Endpoint
+          as="div"
+          method="DELETE"
+          path="/v1/vms/{id}/runs/{run_id}"
+          note="cancel a run"
+          href="/docs/api/runs#delete-v1-vms-id-runs-run-id"
         />
         <Endpoint
           as="div"
@@ -117,6 +143,13 @@ export default function ApiOverviewPage({ highlighted }: { highlighted: string[]
         />
         <Endpoint
           as="div"
+          method="GET"
+          path="/v1/vms/{id}/sessions/{sid}"
+          note="get a session"
+          href="/docs/api/sessions#get-v1-vms-id-sessions-session-id"
+        />
+        <Endpoint
+          as="div"
           method="DELETE"
           path="/v1/vms/{id}/sessions/{sid}"
           note="delete a session"
@@ -129,24 +162,86 @@ export default function ApiOverviewPage({ highlighted }: { highlighted: string[]
           note="read or write files"
           href="/docs/api/sync"
         />
+        <Endpoint
+          as="div"
+          method="GET"
+          path="/v1/vms/{id}/network"
+          note="read a VM's network rules"
+          href="/docs/api/network"
+        />
+        <Endpoint
+          as="div"
+          method="PUT"
+          path="/v1/vms/{id}/network"
+          note="replace a VM's network rules"
+          href="/docs/api/network"
+        />
+        <Endpoint
+          as="div"
+          method="GET"
+          path="/v1/regions"
+          note="this worker's region and platform"
+          href="#service-endpoints"
+        />
+        <Endpoint
+          as="div"
+          method="GET"
+          path="/v1/live"
+          note="liveness"
+          href="#service-endpoints"
+        />
+        <Endpoint
+          as="div"
+          method="GET"
+          path="/metrics"
+          note="Prometheus pool metrics"
+          href="#service-endpoints"
+        />
+        <p id="service-endpoints">
+          <code>/v1/regions</code> reports this server&apos;s platform and
+          resources, and <code>/metrics</code> its pool utilization.
+        </p>
 
         <h2 id="authentication">Authentication</h2>
         <p>
-          BLAST&apos;s HTTP API has no built-in authentication. Run it behind
-          your own network boundary (localhost, a private network, or a
-          reverse proxy) if you need to restrict who can call it. The{" "}
-          <code>api_key</code> under <code>[worker]</code> in{" "}
-          <code>blast.toml</code> is used outbound only, to authenticate
-          BLAST to a control plane it registers with; it is not checked on
-          inbound requests to BLAST&apos;s own API.
+          Set <code>token</code> under <code>[api]</code> in{" "}
+          <code>blast.toml</code> to require{" "}
+          <code>Authorization: Bearer &lt;token&gt;</code> on every request
+          except <code>/v1/live</code>, answering 401{" "}
+          <code>unauthorized</code> otherwise. Without it a standalone
+          BLAST&apos;s API is
+          unauthenticated and listens on every interface, so keep it behind
+          your own network boundary. The <code>api_key</code> under{" "}
+          <code>[worker]</code> is used outbound only, to join a control
+          plane&apos;s pool; requests the control plane sends over the
+          worker&apos;s tunnel are not checked
+          against <code>[api] token</code>.
         </p>
 
         <h2 id="errors">Errors</h2>
         <p>An error response carries the HTTP status and a JSON body:</p>
         <CodeBlock lang="json" code={BLOCKS[1].code} html={highlighted[1]} />
         <p>
-          <code>code</code> mirrors the HTTP status; <code>message</code> is
-          human-readable.
+          This is the API&apos;s error envelope: <code>code</code> is a stable
+          name with one HTTP status (<code>bad_request</code> 400,{" "}
+          <code>unauthorized</code> 401, <code>not_found</code> 404,{" "}
+          <code>already_exists</code> 409,{" "}
+          <code>unsupported_operation</code> 422,{" "}
+          <code>capacity_unavailable</code> 503, <code>internal</code> 500,
+          ...), <code>message</code> is human-readable, and{" "}
+          <code>details</code> names what the error is about.
+        </p>
+
+        <h2 id="refused-operations">Refused operations</h2>
+        <p>
+          What the API defines and BLAST does not do is refused with 422{" "}
+          <code>unsupported_operation</code> and the feature&apos;s name in{" "}
+          <code>details.feature</code>: the control plane&apos;s network policy
+          document (BLAST takes <a href="/docs/api/network" className="link">network rules</a>), VM metrics, shared
+          filesystems, terminal tickets, updating or resizing a VM, signals,
+          durable VMs, filesystem-only forks, presigned and manifest sync, and
+          forking a VM while its runs are in flight or a terminal&apos;s shell
+          runs in it.
         </p>
       </DocsLayout>
     </>
