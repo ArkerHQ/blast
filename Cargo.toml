@@ -4,7 +4,7 @@ version = "0.1.5"
 edition = "2021"
 description = "Open-source VMs-as-a-service: local sandbox orchestration over SmolVM, Hypeman, and Docker"
 license = "MIT"
-repository = "https://github.com/stanford-mast/blast"
+repository = "https://github.com/ArkerHQ/blast"
 
 [[bin]]
 name = "blast"

@@ -18,7 +18,7 @@ curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.37.7/sm
 sudo ln -sf /opt/smolvm/smolvm /usr/local/bin/smolvm
 sudo usermod -aG kvm "$USER"   # takes effect at your next login
 
-cargo install --locked --git https://github.com/stanford-mast/blast
+cargo install --locked --git https://github.com/ArkerHQ/blast --tag v0.1.5
 blast`,
   },
   {
