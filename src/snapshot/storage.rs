@@ -108,7 +108,7 @@ impl SnapshotStore {
             bail!("invalid snapshot generation");
         }
         let mut files = list_files(dir).await?;
-        files.retain(|f| f != LOCAL_GENERATION_FILE);
+        files.retain(|f| f != LOCAL_GENERATION_FILE && f != UNSTORED_FILE);
         if !files.iter().any(|f| f == MANIFEST_FILE) {
             bail!("the snapshot of {vm_id} has no manifest");
         }
@@ -270,6 +270,9 @@ impl SnapshotStore {
     async fn ensure_local_mode(&self, vm_id: &str) -> Result<PathBuf> {
         check_vm_id(vm_id)?;
         let dir = self.snap_dir(vm_id);
+        if fs::try_exists(dir.join(UNSTORED_FILE)).await? {
+            return Ok(dir);
+        }
         let staging = self
             .snapshots_dir()
             .join(format!(".restore-{vm_id}-{}", ulid::Ulid::new()));
@@ -335,11 +338,24 @@ impl SnapshotStore {
         }
     }
 
-    /// Called before the local snapshot is rewritten, so it is no longer
-    /// taken for the stored generation it was restored from.
+    /// Called before the local snapshot is rewritten, so it is taken neither
+    /// for the stored generation it was restored from nor for a complete
+    /// snapshot awaiting its store.
     pub async fn invalidate_local_generation(&self, vm_id: &str) -> Result<()> {
         check_vm_id(vm_id)?;
-        remove_file_if_exists(&self.snap_dir(vm_id).join(LOCAL_GENERATION_FILE)).await
+        let dir = self.snap_dir(vm_id);
+        remove_file_if_exists(&dir.join(LOCAL_GENERATION_FILE)).await?;
+        remove_file_if_exists(&dir.join(UNSTORED_FILE)).await
+    }
+
+    /// Records that the complete local snapshot a suspend just wrote is
+    /// being stored: until a generation is selected, it is the VM's newest
+    /// copy and a resume takes it over anything in storage.
+    pub async fn mark_unstored(&self, vm_id: &str) -> Result<()> {
+        check_vm_id(vm_id)?;
+        fs::write(self.snap_dir(vm_id).join(UNSTORED_FILE), b"")
+            .await
+            .context("mark the local snapshot unstored")
     }
 
     /// The snapshot a VM would resume from, locally or in storage; `None`
