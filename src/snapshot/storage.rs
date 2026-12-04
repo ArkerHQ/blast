@@ -108,7 +108,7 @@ impl SnapshotStore {
             bail!("invalid snapshot generation");
         }
         let mut files = list_files(dir).await?;
-        files.retain(|f| f != LOCAL_GENERATION_FILE);
+        files.retain(|f| f != LOCAL_GENERATION_FILE && f != UNSTORED_FILE);
         if !files.iter().any(|f| f == MANIFEST_FILE) {
             bail!("the snapshot of {vm_id} has no manifest");
         }
@@ -270,7 +270,7 @@ impl SnapshotStore {
     async fn ensure_local_mode(&self, vm_id: &str) -> Result<PathBuf> {
         check_vm_id(vm_id)?;
         let dir = self.snap_dir(vm_id);
-        if self.holds_unstored_snapshot(vm_id).await? {
+        if fs::try_exists(dir.join(UNSTORED_FILE)).await? {
             return Ok(dir);
         }
         let staging = self
@@ -340,22 +340,22 @@ impl SnapshotStore {
 
     /// Called before the local snapshot is rewritten, so it is taken neither
     /// for the stored generation it was restored from nor for a complete
-    /// snapshot until the rewrite writes its backend tag again.
+    /// snapshot awaiting its store.
     pub async fn invalidate_local_generation(&self, vm_id: &str) -> Result<()> {
         check_vm_id(vm_id)?;
         let dir = self.snap_dir(vm_id);
         remove_file_if_exists(&dir.join(LOCAL_GENERATION_FILE)).await?;
-        remove_file_if_exists(&dir.join(BACKEND_TAG_FILE)).await
+        remove_file_if_exists(&dir.join(UNSTORED_FILE)).await
     }
 
-    /// A complete local snapshot that is no stored generation: this worker
-    /// suspended the VM and has not stored that snapshot yet. It is newer
-    /// than anything in storage and is the only copy of the VM's state.
-    async fn holds_unstored_snapshot(&self, vm_id: &str) -> Result<bool> {
-        let dir = self.snap_dir(vm_id);
-        Ok(fs::try_exists(dir.join(BACKEND_TAG_FILE)).await?
-            && fs::try_exists(dir.join(MANIFEST_FILE)).await?
-            && self.local_generation(vm_id).await?.is_none())
+    /// Records that the complete local snapshot a suspend just wrote is
+    /// being stored: until a generation is selected, it is the VM's newest
+    /// copy and a resume takes it over anything in storage.
+    pub async fn mark_unstored(&self, vm_id: &str) -> Result<()> {
+        check_vm_id(vm_id)?;
+        fs::write(self.snap_dir(vm_id).join(UNSTORED_FILE), b"")
+            .await
+            .context("mark the local snapshot unstored")
     }
 
     /// The snapshot a VM would resume from, locally or in storage; `None`

@@ -119,6 +119,10 @@ const CLAIM_TOKEN_FILE: &str = ".blast-claim-generation";
 /// Names the stored generation a local snapshot directory was restored
 /// from; absent once the directory holds anything else.
 const LOCAL_GENERATION_FILE: &str = ".blast-generation";
+/// Marks a local snapshot this worker suspended whose store has not
+/// committed: newer than any stored generation until one is selected.
+/// Never stored with the snapshot.
+const UNSTORED_FILE: &str = ".blast-unstored";
 pub const PORTABLE_STATE_FILE: &str = ".blast-state.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingGeneration {
@@ -380,7 +384,8 @@ impl SnapshotStore {
         }
         let dir = self.selected_snapshots_dir();
         fs::create_dir_all(&dir).await?;
-        crate::durable::write_atomic(&dir.join(vm_id), generation.as_bytes()).map_err(Into::into)
+        crate::durable::write_atomic(&dir.join(vm_id), generation.as_bytes())?;
+        remove_file_if_exists(&self.snap_dir(vm_id).join(UNSTORED_FILE)).await
     }
 
     async fn selected_generation(&self, vm_id: &str) -> Result<Option<String>> {

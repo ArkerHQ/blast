@@ -363,41 +363,82 @@ async fn ensure_local_reuses_the_selected_generation_it_restored() {
     assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
     assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"memory");
 
-    // A local snapshot being rewritten is neither that generation nor complete.
+    // A rewritten local snapshot is no longer taken for that generation.
     store.invalidate_local_generation("vm_a").await.unwrap();
     assert!(store.ensure_local("vm_a").await.is_err());
 }
 
-#[tokio::test]
-async fn ensure_local_resumes_a_suspend_whose_store_failed() {
-    let data = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let store = SnapshotStore::with_shared_storage(
-        data.path(),
-        Storage::Dir(storage.path().to_owned()),
-        true,
-    );
+fn shared_store(data: &Path, storage: &Path) -> SnapshotStore {
+    SnapshotStore::with_shared_storage(data, Storage::Dir(storage.to_owned()), true)
+}
+
+async fn suspend_locally(store: &SnapshotStore, memory: &[u8]) -> PathBuf {
     let dir = store.snap_dir("vm_a");
+    store.invalidate_local_generation("vm_a").await.unwrap();
     fs::create_dir_all(&dir).await.unwrap();
-    fs::write(dir.join("memory.bin"), b"stored").await.unwrap();
+    fs::write(dir.join("memory.bin"), memory).await.unwrap();
     store.write_backend_tag("vm_a", "docker").await.unwrap();
     store.write_manifest(&manifest("vm_a")).await.unwrap();
+    store.mark_unstored("vm_a").await.unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn ensure_local_resumes_a_suspend_whose_store_failed() {
+    let (data, storage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = shared_store(data.path(), storage.path());
 
     // Never stored: the local snapshot is the VM's only copy.
+    let dir = suspend_locally(&store, b"first").await;
     assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
 
+    // Stored, restored, then suspended again with a store that failed: the
+    // newer local snapshot wins over the older stored generation.
     store.persist("vm_a").await.unwrap();
     store.release_local_snapshot("vm_a").await.unwrap();
     store.ensure_local("vm_a").await.unwrap();
-
-    // A later suspend rewrites the restored copy and its store fails: the
-    // newer local snapshot is resumed, not the older stored generation.
-    store.invalidate_local_generation("vm_a").await.unwrap();
-    fs::write(dir.join("memory.bin"), b"newer").await.unwrap();
-    store.write_backend_tag("vm_a", "docker").await.unwrap();
-    store.write_manifest(&manifest("vm_a")).await.unwrap();
+    suspend_locally(&store, b"newer").await;
     assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
     assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"newer");
+}
+
+#[tokio::test]
+async fn ensure_local_restores_a_generation_stored_after_an_unstored_suspend() {
+    let (data, storage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = shared_store(data.path(), storage.path());
+    let dir = suspend_locally(&store, b"suspended").await;
+
+    // The VM resumed from its unstored snapshot, and a later checkpoint
+    // stored and selected a newer generation.
+    let checkpoint = store.checkpoint_dir("vm_a");
+    fs::create_dir_all(&checkpoint).await.unwrap();
+    fs::write(checkpoint.join("memory.bin"), b"checkpoint").await.unwrap();
+    store
+        .write_checkpoint_metadata(&checkpoint, "docker", &manifest("vm_a"))
+        .await
+        .unwrap();
+    let generation = ulid::Ulid::new().to_string();
+    store
+        .persist_checkpoint_generation("vm_a", &checkpoint, &generation)
+        .await
+        .unwrap();
+    store.select_generation("vm_a", &generation).await.unwrap();
+
+    assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
+    assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"checkpoint");
+}
+
+#[tokio::test]
+async fn the_unstored_flag_is_not_stored_with_the_snapshot() {
+    let (data, storage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = shared_store(data.path(), storage.path());
+    let dir = suspend_locally(&store, b"memory").await;
+    store.persist("vm_a").await.unwrap();
+    assert!(!fs::try_exists(dir.join(UNSTORED_FILE)).await.unwrap());
+    store.release_local_snapshot("vm_a").await.unwrap();
+
+    store.ensure_local("vm_a").await.unwrap();
+    assert!(!fs::try_exists(dir.join(UNSTORED_FILE)).await.unwrap());
 }
 
 #[cfg(unix)]

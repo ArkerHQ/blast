@@ -132,6 +132,11 @@ pub async fn suspend_vm(app: &AppState, vm: &VmRecord, reason: &str, held: Optio
                 && state_written
                 && app.backend.snapshots_are_portable()
                 && app.snapshots.can_store().await;
+            if store {
+                if let Err(e) = app.snapshots.mark_unstored(&vm.vm_id).await {
+                    warn!(vm_id = %vm.vm_id, err = %format!("{e:#}"), "failed to mark the snapshot unstored");
+                }
+            }
             app.store
                 .update(&vm.vm_id, |r| {
                     r.state = VmState::Suspended;
