@@ -242,22 +242,36 @@ impl VmBackend for DockerBackend {
         // Replace, never rewrite, the previous snapshot: a fork may still be
         // reading it.
         let partial = snap_dir.join("container.tar.gz.partial");
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "docker save {} | gzip > {}",
-                snap_tag,
-                partial.display()
-            ))
+        // `docker save` pipes straight into `gzip`, with no shell between
+        // them, so neither the tag nor the path is parsed as shell syntax.
+        let mut save = Command::new("docker")
+            .args(["save", &snap_tag])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await?;
-        if !out.status.success() {
+            .spawn()?;
+        let image: Stdio = save
+            .stdout
+            .take()
+            .context("docker save has no stdout")?
+            .try_into()?;
+        let archive = std::fs::File::create(&partial)?;
+        let gzip = Command::new("gzip")
+            .stdin(image)
+            .stdout(archive)
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Wait on both at once, so docker save's stderr is read while gzip
+        // runs and a full stderr pipe cannot stall the pipeline.
+        let (zipped, saved) = tokio::join!(gzip.wait_with_output(), save.wait_with_output());
+        let (zipped, saved) = (zipped?, saved?);
+        if !saved.status.success() {
             bail!(
                 "docker save failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&saved.stderr)
             );
+        }
+        if !zipped.status.success() {
+            bail!("gzip failed: {}", String::from_utf8_lossy(&zipped.stderr));
         }
         tokio::fs::rename(&partial, snap_dir.join("container.tar.gz")).await?;
         // Remove the named image to avoid accumulation.
