@@ -255,13 +255,15 @@ impl VmBackend for DockerBackend {
             .context("docker save has no stdout")?
             .try_into()?;
         let archive = std::fs::File::create(&partial)?;
-        let zipped = Command::new("gzip")
+        let gzip = Command::new("gzip")
             .stdin(image)
             .stdout(archive)
             .stderr(Stdio::piped())
-            .output()
-            .await?;
-        let saved = save.wait_with_output().await?;
+            .spawn()?;
+        // Wait on both at once, so docker save's stderr is read while gzip
+        // runs and a full stderr pipe cannot stall the pipeline.
+        let (zipped, saved) = tokio::join!(gzip.wait_with_output(), save.wait_with_output());
+        let (zipped, saved) = (zipped?, saved?);
         if !saved.status.success() {
             bail!(
                 "docker save failed: {}",
