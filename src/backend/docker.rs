@@ -242,22 +242,34 @@ impl VmBackend for DockerBackend {
         // Replace, never rewrite, the previous snapshot: a fork may still be
         // reading it.
         let partial = snap_dir.join("container.tar.gz.partial");
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "docker save {} | gzip > {}",
-                snap_tag,
-                partial.display()
-            ))
+        // `docker save` pipes straight into `gzip`, with no shell between
+        // them, so neither the tag nor the path is parsed as shell syntax.
+        let mut save = Command::new("docker")
+            .args(["save", &snap_tag])
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let image: Stdio = save
+            .stdout
+            .take()
+            .context("docker save has no stdout")?
+            .try_into()?;
+        let archive = std::fs::File::create(&partial)?;
+        let zipped = Command::new("gzip")
+            .stdin(image)
+            .stdout(archive)
             .stderr(Stdio::piped())
             .output()
             .await?;
-        if !out.status.success() {
+        let saved = save.wait_with_output().await?;
+        if !saved.status.success() {
             bail!(
                 "docker save failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&saved.stderr)
             );
+        }
+        if !zipped.status.success() {
+            bail!("gzip failed: {}", String::from_utf8_lossy(&zipped.stderr));
         }
         tokio::fs::rename(&partial, snap_dir.join("container.tar.gz")).await?;
         // Remove the named image to avoid accumulation.
