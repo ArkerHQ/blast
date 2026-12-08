@@ -75,6 +75,12 @@ pub struct SmolvmBackend {
 /// `SmolVM`'s own state probe among them.
 const AGENT_CONNECTIONS: usize = 8;
 
+/// `SmolVM` serves a machine's port-forward socket
+/// ([`SmolvmBackend::connect_port`]) on its virtio-net backend only with auto
+/// ports on. They also publish the guest's listening ports at or above 1024
+/// on the host's loopback.
+const AUTO_PORTS: &str = "--auto-ports";
+
 /// Every address but the host's own, which a machine under mediated egress
 /// is given to reach: an allow list of its own is what lets the names it
 /// resolves be changed while it runs. It leaves out what `SmolVM` takes for
@@ -546,6 +552,7 @@ impl VmBackend for SmolvmBackend {
             // TSI cannot start under mediated egress.
             create.extend(["--net-backend", "virtio-net"]);
             create.extend(allow_list.iter().map(String::as_str));
+            create.push(AUTO_PORTS);
         }
         let run_result: Result<()> = async {
             Self::check(
@@ -591,18 +598,12 @@ impl VmBackend for SmolvmBackend {
         // directly: even a cpu-only change with memory/disk untouched still
         // fails to start). A VM-fork on this backend is always exactly the
         // size of its source; there is no path to deliver anything else.
-        Self::check(
-            self.smolvm(&[
-                "machine",
-                "create",
-                "--name",
-                &id,
-                "--from",
-                &checkpoint_path.to_string_lossy(),
-            ])
-            .await?,
-            "smolvm create --from",
-        )?;
+        let checkpoint = checkpoint_path.to_string_lossy();
+        let mut create = vec!["machine", "create", "--name", &id, "--from", &checkpoint];
+        if self.egress.is_some() {
+            create.push(AUTO_PORTS);
+        }
+        Self::check(self.smolvm(&create).await?, "smolvm create --from")?;
         // Before it starts, so its first lookup is judged by them: the
         // checkpoint carries its source's names, or none, and a fork that
         // keeps its source's names needs no change.
