@@ -116,7 +116,7 @@ async fn backend_and_snapshots(cfg: &mut Config, remote: bool) -> Result<Backend
             if *mediated_egress && cfg!(unix) {
                 let (binding, listener) = network::decider::EgressBinding::bind(&cfg.data_dir)?;
                 egress = Some((binding.clone(), listener));
-                Arc::new(backend.with_egress(binding, &[cfg.port]))
+                Arc::new(backend.with_egress(binding))
             } else {
                 Arc::new(backend)
             }

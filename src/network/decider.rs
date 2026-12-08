@@ -87,11 +87,6 @@ impl EgressBinding {
         Ok((binding, TcpListener::from_std(listener)?))
     }
 
-    /// The port the decider listens on, on the host's loopback.
-    pub const fn port(&self) -> u16 {
-        self.address.port()
-    }
-
     /// The address and a fresh token for a start of `machine`.
     pub fn launch(&self, machine: &str) -> Result<(String, String)> {
         let token = random_token()?;
