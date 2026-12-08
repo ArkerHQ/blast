@@ -527,7 +527,9 @@ impl SmolvmBackend {
         if matches!(out.ended, Ended::Exited(126 | 127)) {
             let local = self.smolvm_data_dir.join("blast-relay");
             if !local.is_file() {
-                let partial = local.with_extension("partial");
+                // Its own partial file, as another VM may be writing the
+                // relay out at the same time.
+                let partial = local.with_extension(format!("partial-{}", ulid::Ulid::new()));
                 tokio::fs::write(&partial, RELAY).await?;
                 tokio::fs::rename(&partial, &local).await?;
             }
