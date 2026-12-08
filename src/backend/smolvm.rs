@@ -10,9 +10,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use tokio::{process::Command, sync::Semaphore};
 
-use super::{
-    Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, Stdout, VmBackend, VmHandle,
-};
+use super::{Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
 
 /// Fields returned by `smolvm machine ls --json`.
 #[derive(serde::Deserialize)]
@@ -76,7 +74,9 @@ pub struct SmolvmBackend {
 
 /// The relay a VM under mediated egress is reached through (`relay/main.rs`,
 /// built by `build.rs`), and where it goes in the VM.
+#[cfg(unix)]
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blast-relay"));
+#[cfg(unix)]
 const GUEST_RELAY: &str = "/tmp/.blast-relay";
 
 /// `SmolVM`'s guest agent serves this many connections at once (its
@@ -456,6 +456,7 @@ impl SmolvmBackend {
     /// runs in the VM ([`RELAY`]), which reaches the port on the guest's
     /// loopback as the forwarder would. A relay that does not answer, killed
     /// or never started, is started again once.
+    #[cfg(unix)]
     async fn connect_relayed(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut fresh = false;
@@ -492,6 +493,7 @@ impl SmolvmBackend {
     /// The loopback host port `vm`'s relay is published on: the one known
     /// unless `fresh`, else that of the relay running in the VM, started first
     /// if none answers there, published again.
+    #[cfg(unix)]
     async fn relay_port(&self, vm: &VmHandle, fresh: bool) -> Result<u16> {
         let slot = self
             .relays
@@ -513,10 +515,11 @@ impl SmolvmBackend {
 
     /// The guest port of the relay running in `vm`, copying it in and starting
     /// it first when it is not there.
+    #[cfg(unix)]
     async fn start_relay(&self, vm: &VmHandle) -> Result<u16> {
         let detach = format!("{GUEST_RELAY} --detach {GUEST_RELAY}.port");
         let mut out = self
-            .run(vm, Exec::internal(&detach, Stdout::Capture))
+            .run(vm, Exec::internal(&detach, super::Stdout::Capture))
             .await?;
         if matches!(out.ended, Ended::Exited(126 | 127)) {
             let local = self.smolvm_data_dir.join("blast-relay");
@@ -527,7 +530,7 @@ impl SmolvmBackend {
             }
             self.write_file(vm, GUEST_RELAY, &local, 0o755).await?;
             out = self
-                .run(vm, Exec::internal(&detach, Stdout::Capture))
+                .run(vm, Exec::internal(&detach, super::Stdout::Capture))
                 .await?;
         }
         if out.ended != Ended::Exited(0) {
@@ -545,6 +548,7 @@ impl SmolvmBackend {
 
     /// Publishes guest `port` of `machine` on a free loopback host port, through
     /// the machine's ports socket, and returns the host port.
+    #[cfg(unix)]
     async fn publish_port(&self, machine: &str, port: u16) -> Result<u16> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let socket = self.machine_dir(machine).join("ports.sock");
