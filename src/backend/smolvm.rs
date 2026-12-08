@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -66,6 +67,9 @@ pub struct SmolvmBackend {
     /// The decider every machine's outbound TCP is put to; see
     /// [`crate::network::decider`].
     egress: Option<Arc<crate::network::decider::EgressBinding>>,
+    /// The loopback host port each guest port of a machine under mediated
+    /// egress is published on; see [`Self::connect_published`].
+    published: Mutex<HashMap<(String, u16), u16>>,
 }
 
 /// `SmolVM`'s guest agent serves this many connections at once (its
@@ -207,6 +211,7 @@ impl SmolvmBackend {
             exec_slots: Mutex::default(),
             pruning: Arc::default(),
             egress: None,
+            published: Mutex::default(),
         }
     }
 
@@ -250,6 +255,10 @@ impl SmolvmBackend {
         if let Some(egress) = &self.egress {
             egress.forget(machine);
         }
+        self.published
+            .lock()
+            .unwrap()
+            .retain(|(published, _), _| published != machine);
     }
 
     fn exec_slots(&self, machine: &str) -> Arc<Semaphore> {
@@ -427,12 +436,59 @@ impl SmolvmBackend {
     /// machine's name, under the cache directory [`Self::command`] gives it.
     #[cfg(unix)]
     fn port_forward_socket(&self, machine: &str) -> PathBuf {
+        self.machine_dir(machine).join("port-forward.sock")
+    }
+
+    /// The directory `SmolVM` keeps `machine`'s sockets in, named by a hash of
+    /// its name.
+    fn machine_dir(&self, machine: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         let hash = hex::encode(&Sha256::digest(machine.as_bytes())[..8]);
-        self.smolvm_data_dir
-            .join("cache/smolvm/vms")
-            .join(hash)
-            .join("port-forward.sock")
+        self.smolvm_data_dir.join("cache/smolvm/vms").join(hash)
+    }
+
+    /// A connection to guest `port` of `machine` under mediated egress, where
+    /// `SmolVM` gives the machine no port forwarder: through a host port
+    /// published on loopback, which dials the guest's own address, so a server
+    /// listening only on the guest's loopback is not reached. The port is
+    /// published on first use, and again when the machine has restarted since
+    /// and its old host port is gone.
+    async fn connect_published(&self, machine: &str, port: u16) -> Result<super::GuestStream> {
+        let key = (machine.to_owned(), port);
+        let known = self.published.lock().unwrap().get(&key).copied();
+        if let Some(host) = known {
+            if let Ok(stream) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host)).await {
+                return Ok(Box::new(stream));
+            }
+        }
+        let host = self.publish_port(machine, port).await?;
+        self.published.lock().unwrap().insert(key, host);
+        let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host))
+            .await
+            .with_context(|| format!("connect published port {host}"))?;
+        Ok(Box::new(stream))
+    }
+
+    /// Publishes guest `port` of `machine` on a free loopback host port, through
+    /// the machine's ports socket, and returns the host port.
+    async fn publish_port(&self, machine: &str, port: u16) -> Result<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = self.machine_dir(machine).join("ports.sock");
+        let mut stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .with_context(|| format!("connect {}", socket.display()))?;
+        stream
+            .write_all(format!("allocate {port}\n").as_bytes())
+            .await?;
+        stream.shutdown().await?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        reply
+            .trim()
+            .strip_prefix("ok ")
+            .and_then(|mapping| mapping.split_once(':'))
+            .and_then(|(host, _)| host.parse().ok())
+            .with_context(|| format!("publish guest port {port}: {}", reply.trim()))
     }
 
     /// The `SmolVM` binary, pointed at this worker's data directory.
@@ -841,6 +897,9 @@ impl VmBackend for SmolvmBackend {
     #[cfg(unix)]
     async fn connect_port(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::AsyncWriteExt;
+        if self.egress.is_some() {
+            return self.connect_published(&vm.id, port).await;
+        }
         let socket = self.port_forward_socket(&vm.id);
         let mut stream = tokio::net::UnixStream::connect(&socket)
             .await
