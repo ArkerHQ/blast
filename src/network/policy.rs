@@ -545,9 +545,7 @@ fn check_rule(rule: &Rule, at: &dyn Fn(String) -> Refusal) -> Result<()> {
         if values.is_empty() {
             return Err(at(format!("header `{name}` must list a value")));
         }
-        if values.iter().any(|value| names_api_key(value)) {
-            return Err(unsupported("$arker_api_key"));
-        }
+        check_written_values(values, at)?;
     }
     match rule.direction {
         Direction::Inbound => check_inbound(rule, at),
@@ -572,18 +570,13 @@ fn check_inbound(rule: &Rule, at: &dyn Fn(String) -> Refusal) -> Result<()> {
     if matches!(rule.action, RuleAction::Rewrite { .. }) {
         return Err(unsupported("rewrite"));
     }
-    if rule.opens_ports() {
-        match &m.ports {
-            None => {
-                return Err(at(
-                    "an inbound `allow` must name the ports it opens".to_owned()
-                ))
-            }
-            Some(ports) if ports.iter().any(|port| matches!(port, Port::Range(_))) => {
-                return Err(at("inbound rules take single ports, not ranges".to_owned()))
-            }
-            Some(_) => {}
-        }
+    if (m.ports.iter().flatten()).any(|port| matches!(port, Port::Range(_))) {
+        return Err(at("inbound rules take single ports, not ranges".to_owned()));
+    }
+    if rule.opens_ports() && m.ports.is_none() {
+        return Err(at(
+            "an inbound `allow` must name the ports it opens".to_owned()
+        ));
     }
     Ok(())
 }
@@ -611,13 +604,7 @@ fn check_outbound(rule: &Rule, at: &dyn Fn(String) -> Refusal) -> Result<()> {
         {
             return Err(at(format!("`{name}` is not a header name")));
         }
-        if let Some(token) = rewrite
-            .headers
-            .values()
-            .find_map(|value| request_token(value))
-        {
-            return Err(unsupported(&token));
-        }
+        check_written_values(rewrite.headers.values(), at)?;
     }
     Ok(())
 }
@@ -1017,27 +1004,38 @@ fn fill_secrets(value: &str, secrets: &BTreeMap<String, String>) -> Option<Strin
     (!missing.get()).then_some(filled)
 }
 
-/// Whether a match value asks for one of the VM's organization's API keys.
-fn names_api_key(value: &str) -> bool {
-    let found = std::cell::Cell::new(false);
-    expand(value, |token| {
-        if matches!(token, Token::Other("arker_api_key")) {
-            found.set(true);
+/// What a header value a rule matches or sets is refused for: the mask a
+/// read shows in place of a credential, or a token the API fills in from
+/// the request or the VM's organization, which BLAST does not.
+fn check_written_values<'v>(
+    values: impl IntoIterator<Item = &'v String>,
+    at: &dyn Fn(String) -> Refusal,
+) -> Result<()> {
+    for value in values {
+        if value == REDACTED {
+            return Err(at(format!(
+                "a header value is `{REDACTED}`, the mask a read shows in place of a \
+                 credential; send the real value"
+            )));
         }
-        None
-    });
-    found.get()
+        if let Some(token) = filled_token(value) {
+            return Err(unsupported(&token));
+        }
+    }
+    Ok(())
 }
 
-/// The first token of a rewrite value that the API fills in from the request
-/// (`$domain`, `$path`, `${header:NAME}`, …), which BLAST does not.
-fn request_token(value: &str) -> Option<String> {
+/// The first token of `value` that the API fills in from the request or the
+/// VM's organization (`$domain`, `${header:NAME}`, `$arker_api_key`, …).
+fn filled_token(value: &str) -> Option<String> {
     let found = std::cell::RefCell::new(None);
     expand(value, |token| {
         if let Token::Other(name) = token {
-            let request = matches!(name, "domain" | "path" | "method" | "vm_id" | "body")
-                || name.starts_with("header:");
-            if request && found.borrow().is_none() {
+            let filled = matches!(
+                name,
+                "domain" | "path" | "method" | "vm_id" | "body" | "arker_api_key"
+            ) || name.starts_with("header:");
+            if filled && found.borrow().is_none() {
                 *found.borrow_mut() = Some(format!("${name}"));
             }
         }
@@ -1182,6 +1180,14 @@ mod tests {
                 json!({"type": "outbound", "priority": 1, "match": {"ports": [8080], "paths": ["/"]}, "action": "allow"}),
                 "ports",
             ),
+            (
+                json!({"type": "outbound", "priority": 1, "action": {"rewrite": {"headers": {"x": "Bearer $arker_api_key"}}}}),
+                "$arker_api_key",
+            ),
+            (
+                json!({"type": "inbound", "priority": 1, "match": {"ports": [80], "headers": {"x": ["$vm_id"]}}, "action": "allow"}),
+                "$vm_id",
+            ),
         ];
         for (rule, field) in cases {
             assert_eq!(
@@ -1190,6 +1196,22 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn what_cannot_be_applied_as_written_is_invalid() {
+        let invalid = |rule: Value| {
+            matches!(
+                policy(&json!({"rules": {"r": rule}})),
+                Err(Refusal::Invalid(_))
+            )
+        };
+        assert!(invalid(json!({"type": "inbound", "priority": 1,
+            "match": {"ports": [[3000, 4000]]}, "action": "deny"})));
+        assert!(invalid(json!({"type": "inbound", "priority": 1,
+            "match": {"ports": [80], "headers": {"x-token": ["***"]}}, "action": "allow"})));
+        assert!(invalid(json!({"type": "outbound", "priority": 1,
+            "action": {"rewrite": {"headers": {"authorization": "***"}}}})));
     }
 
     #[test]

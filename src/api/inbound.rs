@@ -6,10 +6,10 @@
 //! caller's credentials. It sets `X-Forwarded-For` to the caller's address
 //! alone, replacing whatever the caller sent, so inbound rules on addresses
 //! read it as the caller's, and sets [`CALLER_HEADER`] to who the caller is,
-//! so the VM's inbound rules can open a port to its owner alone. This worker starts the VM if it is not running,
-//! keeps it from being paused or suspended for as long as the request, or the
-//! connection it upgrades to, lasts, and relays the request over HTTP/1.1 to
-//! the port on the guest's own loopback. A VM serving requests and running
+//! so the VM's inbound rules can open a port to its owner alone. This worker
+//! starts the VM if it is not running, keeps it from being paused or suspended
+//! for as long as the request, or the connection it upgrades to, lasts, and
+//! relays the request over HTTP/1.1 to the port on the guest's own loopback. A VM serving requests and running
 //! nothing stays idle to the control plane. The guest's answer goes back as
 //! the guest gave it, errors included: only a request that nothing in the
 //! guest accepted is answered here, as `port_not_listening`. A drain ends
