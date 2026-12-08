@@ -10,7 +10,9 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use tokio::{process::Command, sync::Semaphore};
 
-use super::{Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
+use super::{
+    Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, Stdout, VmBackend, VmHandle,
+};
 
 /// Fields returned by `smolvm machine ls --json`.
 #[derive(serde::Deserialize)]
@@ -67,10 +69,15 @@ pub struct SmolvmBackend {
     /// The decider every machine's outbound TCP is put to; see
     /// [`crate::network::decider`].
     egress: Option<Arc<crate::network::decider::EgressBinding>>,
-    /// The loopback host port each guest port of a machine under mediated
-    /// egress is published on; see [`Self::connect_published`].
-    published: Mutex<HashMap<(String, u16), u16>>,
+    /// The loopback host port each machine under mediated egress publishes
+    /// its relay on, once it has one; see [`Self::connect_relayed`].
+    relays: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<u16>>>>>,
 }
+
+/// The relay a VM under mediated egress is reached through (`relay/main.rs`,
+/// built by `build.rs`), and where it goes in the VM.
+const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blast-relay"));
+const GUEST_RELAY: &str = "/tmp/.blast-relay";
 
 /// `SmolVM`'s guest agent serves this many connections at once (its
 /// `MAX_CONCURRENT_CONNECTIONS`) and accepts none while they are all in use:
@@ -211,7 +218,7 @@ impl SmolvmBackend {
             exec_slots: Mutex::default(),
             pruning: Arc::default(),
             egress: None,
-            published: Mutex::default(),
+            relays: Mutex::default(),
         }
     }
 
@@ -255,10 +262,7 @@ impl SmolvmBackend {
         if let Some(egress) = &self.egress {
             egress.forget(machine);
         }
-        self.published
-            .lock()
-            .unwrap()
-            .retain(|(published, _), _| published != machine);
+        self.relays.lock().unwrap().remove(machine);
     }
 
     fn exec_slots(&self, machine: &str) -> Arc<Semaphore> {
@@ -447,26 +451,96 @@ impl SmolvmBackend {
         self.smolvm_data_dir.join("cache/smolvm/vms").join(hash)
     }
 
-    /// A connection to guest `port` of `machine` under mediated egress, where
-    /// `SmolVM` gives the machine no port forwarder: through a host port
-    /// published on loopback, which dials the guest's own address, so a server
-    /// listening only on the guest's loopback is not reached. The port is
-    /// published on first use, and again when the machine has restarted since
-    /// and its old host port is gone.
-    async fn connect_published(&self, machine: &str, port: u16) -> Result<super::GuestStream> {
-        let key = (machine.to_owned(), port);
-        let known = self.published.lock().unwrap().get(&key).copied();
-        if let Some(host) = known {
-            if let Ok(stream) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host)).await {
-                return Ok(Box::new(stream));
+    /// A connection to guest `port` of `vm` under mediated egress, where
+    /// `SmolVM` gives the machine no port forwarder: through the relay BLAST
+    /// runs in the VM ([`RELAY`]), which reaches the port on the guest's
+    /// loopback as the forwarder would. A relay that does not answer, killed
+    /// or never started, is started again once.
+    async fn connect_relayed(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut fresh = false;
+        loop {
+            let host = self.relay_port(vm, fresh).await?;
+            let answered = async {
+                let mut stream =
+                    tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host)).await?;
+                stream.write_all(format!("{port}\n").as_bytes()).await?;
+                let mut reply = Vec::new();
+                while !reply.ends_with(b"\n") && reply.len() < 16 {
+                    let byte = stream.read_u8().await?;
+                    reply.push(byte);
+                }
+                anyhow::Ok((stream, reply))
+            }
+            .await;
+            match answered {
+                // Refused, the relay has closed the stream, which its reader
+                // sees as nothing listening.
+                Ok((stream, reply)) if reply == b"ok\n" || reply == b"refused\n" => {
+                    return Ok(Box::new(stream));
+                }
+                _ if !fresh => fresh = true,
+                Ok((_, reply)) => bail!(
+                    "the VM's relay answered {:?}",
+                    String::from_utf8_lossy(&reply)
+                ),
+                Err(error) => return Err(error.context("reach the VM's relay")),
             }
         }
-        let host = self.publish_port(machine, port).await?;
-        self.published.lock().unwrap().insert(key, host);
-        let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host))
-            .await
-            .with_context(|| format!("connect published port {host}"))?;
-        Ok(Box::new(stream))
+    }
+
+    /// The loopback host port `vm`'s relay is published on: the one known
+    /// unless `fresh`, else that of the relay running in the VM, started first
+    /// if none answers there, published again.
+    async fn relay_port(&self, vm: &VmHandle, fresh: bool) -> Result<u16> {
+        let slot = self
+            .relays
+            .lock()
+            .unwrap()
+            .entry(vm.id.clone())
+            .or_default()
+            .clone();
+        let mut known = slot.lock().await;
+        if let (Some(host), false) = (*known, fresh) {
+            return Ok(host);
+        }
+        let guest = self.start_relay(vm).await?;
+        let host = self.publish_port(&vm.id, guest).await?;
+        *known = Some(host);
+        drop(known);
+        Ok(host)
+    }
+
+    /// The guest port of the relay running in `vm`, copying it in and starting
+    /// it first when it is not there.
+    async fn start_relay(&self, vm: &VmHandle) -> Result<u16> {
+        let detach = format!("{GUEST_RELAY} --detach {GUEST_RELAY}.port");
+        let mut out = self
+            .run(vm, Exec::internal(&detach, Stdout::Capture))
+            .await?;
+        if matches!(out.ended, Ended::Exited(126 | 127)) {
+            let local = self.smolvm_data_dir.join("blast-relay");
+            if !local.is_file() {
+                let partial = local.with_extension("partial");
+                tokio::fs::write(&partial, RELAY).await?;
+                tokio::fs::rename(&partial, &local).await?;
+            }
+            self.write_file(vm, GUEST_RELAY, &local, 0o755).await?;
+            out = self
+                .run(vm, Exec::internal(&detach, Stdout::Capture))
+                .await?;
+        }
+        if out.ended != Ended::Exited(0) {
+            bail!(
+                "start the VM's relay: {:?}: {}",
+                out.ended,
+                String::from_utf8_lossy(&out.stderr.bytes).trim()
+            );
+        }
+        String::from_utf8_lossy(&out.stdout.bytes)
+            .trim()
+            .parse()
+            .context("the VM's relay port")
     }
 
     /// Publishes guest `port` of `machine` on a free loopback host port, through
@@ -898,7 +972,7 @@ impl VmBackend for SmolvmBackend {
     async fn connect_port(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::AsyncWriteExt;
         if self.egress.is_some() {
-            return self.connect_published(&vm.id, port).await;
+            return self.connect_relayed(vm, port).await;
         }
         let socket = self.port_forward_socket(&vm.id);
         let mut stream = tokio::net::UnixStream::connect(&socket)
