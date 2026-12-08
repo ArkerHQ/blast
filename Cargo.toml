@@ -1,6 +1,6 @@
 [package]
 name = "blast_core"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 description = "Open-source VMs-as-a-service: local sandbox orchestration over SmolVM, Hypeman, and Docker"
 license = "MIT"
@@ -49,6 +49,9 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
+policy-match = { path = "policy-match" }
+# The policy types, generated from the Arker API's public contract.
+typify = "=0.7.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
@@ -64,3 +67,4 @@ lto = true
 codegen-units = 1
 
 [workspace]
+members = ["policy-match"]

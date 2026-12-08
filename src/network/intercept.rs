@@ -24,7 +24,7 @@ use tokio::{
 
 use super::{
     decider::strip_port,
-    spec::{self, Action, Connection},
+    spec::{self, Connection},
 };
 use crate::api::handlers::AppState;
 
@@ -187,7 +187,7 @@ async fn handle(
         .map(|value| strip_port(value).to_owned())
         .or_else(|| request.uri().host().map(str::to_owned))
         .or_else(|| upstream.hello_name.clone())
-        .and_then(|host| spec::canonical_name(&host));
+        .and_then(|host| policy_match::canonical_host(&host));
     let Some(host) = host else {
         return answer(StatusCode::BAD_REQUEST, "a request must name its host\n");
     };
@@ -208,7 +208,7 @@ async fn handle(
     if request
         .uri()
         .host()
-        .is_some_and(|named| spec::canonical_name(named).as_deref() != Some(host.as_str()))
+        .is_some_and(|named| policy_match::canonical_host(named).as_deref() != Some(host.as_str()))
     {
         return answer(
             StatusCode::MISDIRECTED_REQUEST,
@@ -220,16 +220,16 @@ async fn handle(
     let Some(target) = request
         .uri()
         .path_and_query()
-        .and_then(|target| spec::canonical_path(target.as_str()))
+        .and_then(|target| policy_match::canonical_path(target.as_str()).ok())
         .and_then(|target| target.parse::<hyper::Uri>().ok())
     else {
         return answer(StatusCode::BAD_REQUEST, "the request path is ambiguous\n");
     };
     *request.uri_mut() = target;
     let rules = app.networks.rules(&upstream.vm_id).await;
-    let resolved = app.resolver.resolve(rules.egress.exact_hosts()).await;
-    let lookup = |name: &str| resolved.get(name).cloned().unwrap_or_default();
-    let decided = rules.egress.decide_request(
+    let resolved = app.resolver.resolve(rules.exact_hosts()).await;
+    let lookup = |host: &str| super::decider::Resolver::addresses(&resolved, host);
+    let decided = rules.decide_request(
         &Connection {
             ip: upstream.destination.ip(),
             port: upstream.destination.port(),
@@ -242,27 +242,26 @@ async fn handle(
             headers: request.headers(),
         },
     );
-    let action = decided.map_or(rules.egress.default, |rule| rule.action);
-    if action == Action::Deny {
+    if !rules.forwards(decided) {
         return answer(StatusCode::FORBIDDEN, REFUSED_BODY);
     }
     // TLS proves the upstream is the host's; plaintext goes only to an
     // address the host resolves to.
     if !upstream.tls
-        && decided.is_some_and(|rule| rule.hosts.is_some())
+        && decided.is_some_and(|rule| rule.criteria().hosts.is_some())
         && !app.resolver.pins(&host, upstream.destination.ip()).await
     {
         return answer(StatusCode::FORBIDDEN, REFUSED_BODY);
     }
-    if let Some(http) = decided.and_then(|rule| rule.http.as_ref()) {
+    if let Some(rewrite) = decided.and_then(|rule| rule.rewrite()) {
         let headers = request.headers_mut();
-        for name in &http.remove_headers {
+        for name in &rewrite.remove_headers {
             headers.remove(name.as_str());
         }
-        for (name, value) in &http.set_headers {
+        for (name, value) in &rewrite.headers {
             if let (Ok(name), Ok(value)) = (
                 header::HeaderName::from_bytes(name.as_bytes()),
-                header::HeaderValue::from_str(value),
+                header::HeaderValue::from_str(&rules.rewritten(value)),
             ) {
                 headers.insert(name, value);
             }

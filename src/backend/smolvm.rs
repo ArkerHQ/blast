@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use tokio::{process::Command, sync::Semaphore};
 
 use super::{Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
-use crate::network::spec::HostName;
 
 /// Fields returned by `smolvm machine ls --json`.
 #[derive(serde::Deserialize)]
@@ -38,7 +37,7 @@ impl MachineInfo {
 
     /// Whether the machine's allow list is the one `resolvable` sets, as
     /// `SmolVM` stores it: a name exactly as `=name`.
-    fn allows(&self, resolvable: Option<&[HostName]>) -> bool {
+    fn allows(&self, resolvable: Option<&[String]>) -> bool {
         let hosts: Vec<String> = host_patterns(resolvable)
             .into_iter()
             .map(|pattern| {
@@ -119,7 +118,7 @@ const NO_NAME: &str = "nothing.invalid";
 /// The allow list a machine resolves `resolvable` under: every reachable
 /// address, and the names as `SmolVM` reads a host pattern, a name exactly
 /// or `*.` every name below it.
-fn allow_list_args(resolvable: Option<&[HostName]>) -> Vec<String> {
+fn allow_list_args(resolvable: Option<&[String]>) -> Vec<String> {
     let mut args = Vec::new();
     for cidr in REACHABLE_CIDRS {
         args.extend(["--allow-cidr".to_owned(), cidr.to_owned()]);
@@ -131,20 +130,11 @@ fn allow_list_args(resolvable: Option<&[HostName]>) -> Vec<String> {
 }
 
 /// The host patterns `resolvable` is given to `SmolVM` as.
-fn host_patterns(resolvable: Option<&[HostName]>) -> Vec<String> {
+fn host_patterns(resolvable: Option<&[String]>) -> Vec<String> {
     match resolvable {
         None => Vec::new(),
         Some([]) => vec![NO_NAME.to_owned()],
-        Some(names) => names
-            .iter()
-            .map(|host| {
-                if host.subdomains {
-                    format!("*.{}", host.name)
-                } else {
-                    host.name.clone()
-                }
-            })
-            .collect(),
+        Some(names) => names.to_vec(),
     }
 }
 
@@ -327,7 +317,7 @@ impl SmolvmBackend {
     /// Gives machine `id` the allow list it resolves `resolvable` under: a
     /// running machine follows it from its next lookup, a stopped one from
     /// its start.
-    async fn set_allow_list(&self, id: &str, resolvable: Option<&[HostName]>) -> Result<()> {
+    async fn set_allow_list(&self, id: &str, resolvable: Option<&[String]>) -> Result<()> {
         if self.egress.is_none() {
             return Ok(());
         }
@@ -509,7 +499,7 @@ impl VmBackend for SmolvmBackend {
         image: &str,
         resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let allow_list = allow_list_args(resolvable);
         let id = ulid::Ulid::new().to_string();
@@ -576,7 +566,7 @@ impl VmBackend for SmolvmBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let id = ulid::Ulid::new().to_string();
         let checkpoint_path = snap_dir.join("machine.smolcheckpoint");
@@ -814,7 +804,7 @@ impl VmBackend for SmolvmBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }
@@ -861,7 +851,7 @@ impl VmBackend for SmolvmBackend {
 
     /// Through the machine's allow list, which its network runtime follows
     /// from its next lookup.
-    async fn restrict_dns(&self, vm: &VmHandle, names: Option<&[HostName]>) -> Result<()> {
+    async fn restrict_dns(&self, vm: &VmHandle, names: Option<&[String]>) -> Result<()> {
         if self.egress.is_none() {
             return match names {
                 None => Ok(()),
@@ -889,9 +879,17 @@ mod tests {
         use std::os::unix::{fs::PermissionsExt, process::CommandExt};
         let dir = tempfile::tempdir().unwrap();
         let setsid = dir.path().join("setsid");
-        std::fs::write(&setsid, "#!/bin/sh\nshift\nprintf via-setsid:\nexec \"$@\"\n").unwrap();
+        std::fs::write(
+            &setsid,
+            "#!/bin/sh\nshift\nprintf via-setsid:\nexec \"$@\"\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&setsid, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
         let mut command = std::process::Command::new("sh");
         command
             .args(["-c", super::CONTROLLING_TERMINAL, "sh", "echo", "ran"])
@@ -961,18 +959,7 @@ mod tests {
     /// `SmolVM` stores another.
     #[test]
     fn a_machine_allows_what_it_stores_as_smolvm_stores_it() {
-        let names = [
-            HostName {
-                name: "api.example.com".into(),
-                subdomains: false,
-                depth: None,
-            },
-            HostName {
-                name: "example.org".into(),
-                subdomains: true,
-                depth: None,
-            },
-        ];
+        let names = ["api.example.com".to_owned(), "*.example.org".to_owned()];
         let stored = listed_with(Some(&["=api.example.com", "*.example.org"]), None);
         assert!(stored.allows(Some(&names)));
         assert!(!stored.allows(Some(&names[..1])));
@@ -1141,11 +1128,6 @@ mod tests {
     /// empty list still filters.
     #[test]
     fn resolvable_names_become_the_host_patterns_smolvm_takes() {
-        let name = |name: &str, subdomains| HostName {
-            name: name.into(),
-            subdomains,
-            depth: None,
-        };
         let patterns = |resolvable| {
             let args = allow_list_args(resolvable);
             let at: Vec<String> = args
@@ -1164,10 +1146,7 @@ mod tests {
         assert_eq!(patterns(None), Vec::<String>::new());
         assert_eq!(patterns(Some(&[])), vec!["nothing.invalid"]);
         assert_eq!(
-            patterns(Some(&[
-                name("api.example.com", false),
-                name("example.net", true)
-            ])),
+            patterns(Some(&["api.example.com".into(), "*.example.net".into()])),
             vec!["api.example.com", "*.example.net"]
         );
     }

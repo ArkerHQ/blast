@@ -19,10 +19,11 @@ use crate::{
     backend::{Ended, Exec, Stdout},
     network::{
         self,
-        policy::{Change, Policy, Refusal},
+        policy::{Change, Refusal},
         spec, Conflict, Network, VmNetwork,
     },
 };
+use policy_match::MatchReading;
 
 pub async fn get_network(
     State(s): State<AppState>,
@@ -60,9 +61,7 @@ pub async fn get_policies(
     Path(vm_id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     find_vm(&s, &vm_id).await?;
-    Ok(Json(
-        held_policy(&s.networks.rules(&vm_id).await)?.policy_doc(),
-    ))
+    Ok(Json(s.networks.rules(&vm_id).await.policy_doc()))
 }
 
 /// `PUT /vms/{vm_id}/policies`: replaces the VM's policy with the API's
@@ -70,11 +69,26 @@ pub async fn get_policies(
 pub async fn put_policies(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<serde_json::Value> {
     let change = Change::parse_replacement(&body).map_err(policy_refusal)?;
-    let written = change_policy(&s, &vm_id, &change).await?;
-    Ok(Json(held_policy(&written.network)?.policy_doc()))
+    let written = change_policy(&s, &vm_id, &change, match_reading(&headers)?).await?;
+    Ok(Json(written.network.policy_doc()))
+}
+
+/// How the control plane says a VM's hosts and paths match, sent as JSON
+/// with each policy write and fork.
+pub const READING_HEADER: &str = "blast-match-reading";
+
+pub fn match_reading(headers: &HeaderMap) -> Result<Option<MatchReading>, ApiError> {
+    headers
+        .get(READING_HEADER)
+        .map(|value| {
+            serde_json::from_slice(value.as_bytes())
+                .map_err(|_| ApiError::bad_request(format!("{READING_HEADER} is not a reading")))
+        })
+        .transpose()
 }
 
 /// Writes `change` over the VM's policy and applies the result at once.
@@ -82,57 +96,45 @@ pub async fn change_policy(
     s: &AppState,
     vm_id: &str,
     change: &Change,
+    reading: Option<MatchReading>,
 ) -> Result<VmNetwork, ApiError> {
     write_network(s, vm_id, None, |held| {
-        let policy = change
-            .apply(&held_policy(&held.network)?)
-            .map_err(policy_refusal)?;
-        Ok(policy.network(&held.network))
+        let mut network = change.apply(&held.network);
+        network.reading = reading.unwrap_or(network.reading);
+        Ok(network)
     })
     .await
 }
 
-/// The network a fork with the policy change `change` starts with: its
-/// source's policy, if any, with the change applied.
+/// The network a fork asks for through the API: its source's, with the
+/// policy change and reading it names. `None` when there is no change and
+/// no network to read anew, so the fork keeps its source's as it is.
 pub async fn fork_policy_network(
     s: &AppState,
     source_vm_id: Option<&str>,
-    change: &Change,
-) -> Result<Network, ApiError> {
+    change: Option<Change>,
+    reading: Option<MatchReading>,
+) -> Option<Network> {
     let held = match source_vm_id {
-        Some(source) => s.networks.rules(source).await,
-        None => Network::default(),
+        Some(source) => s.networks.get(source).await.map(|held| held.network),
+        None => None,
     };
-    let policy = change.apply(&held_policy(&held)?).map_err(policy_refusal)?;
-    Ok(policy.network(&held))
-}
-
-/// The policy a VM's network keeps. A network written as BLAST rules has no
-/// policy, and is refused rather than read as an empty one.
-pub fn held_policy(network: &Network) -> Result<Policy, ApiError> {
-    let written_as_rules = network.document.is_null()
-        && (network.egress != spec::Egress::default()
-            || network.inbound != spec::Inbound::default()
-            || !network.schedule.is_empty());
-    let policy = if written_as_rules {
-        None
-    } else {
-        Policy::from_document(&network.document).ok()
-    };
-    policy.ok_or_else(|| {
-        ApiError::unsupported(
-            Some("network_policy"),
-            "the VM's network rules were written as BLAST rules, not as a policy",
-        )
-    })
+    if change.is_none() && (held.is_none() || reading.is_none()) {
+        return None;
+    }
+    let held = held.unwrap_or_default();
+    let mut network = change.map_or_else(|| held.clone(), |change| change.apply(&held));
+    network.reading = reading.unwrap_or(network.reading);
+    Some(network)
 }
 
 pub fn policy_refusal(refusal: Refusal) -> ApiError {
     match refusal {
         Refusal::Invalid(message) => ApiError::bad_request(message),
-        Refusal::Unsupported(field) => {
-            ApiError::unsupported(Some("network_policy"), Refusal::unsupported_message(&field))
-        }
+        Refusal::Unsupported(field) => ApiError::unsupported(
+            Some("network_policy"),
+            format!("Network policy rules that use `{field}` are not available for VMs on BLAST workers"),
+        ),
     }
 }
 
@@ -154,8 +156,8 @@ async fn write_network(
     // The names a running guest resolves change before the rules are kept,
     // so a machine that cannot take them refuses the write; a stopped one
     // takes them when it starts.
-    let before = held.network.egress.resolvable.clone();
-    let after = network.egress.resolvable.clone();
+    let before = held.network.resolvable.clone();
+    let after = network.resolvable.clone();
     let prepared = with_rules(held, network)?;
     let running = s.store.get(vm_id).await.and_then(|vm| vm.handle);
     if let Some(handle) = running.as_ref().filter(|_| before != after) {
@@ -285,8 +287,8 @@ async fn note_trusted(s: &AppState, vm_id: &str, ca: &network::ca::CaPem) -> Res
 /// What a write or a fork is refused for: rules that cannot be applied as
 /// written, or outbound rules on a backend that cannot apply them.
 fn check(s: &AppState, network: &Network) -> Result<(), ApiError> {
-    spec::validate(network).map_err(ApiError::bad_request)?;
-    if !network.egress.allows_everything() && s.egress.is_none() {
+    spec::validate(network).map_err(policy_refusal)?;
+    if !network.allows_every_connection() && s.egress.is_none() {
         return Err(ApiError::unsupported(
             Some("network_policy"),
             "outbound rules need the smolvm backend with mediated_egress",
@@ -298,7 +300,7 @@ fn check(s: &AppState, network: &Network) -> Result<(), ApiError> {
 /// `held` with `network` for its rules, and a CA when they read requests.
 fn with_rules(held: VmNetwork, network: Network) -> Result<VmNetwork, ApiError> {
     let mut prepared = VmNetwork { network, ..held };
-    if prepared.network.egress.intercepts() && prepared.ca.is_none() {
+    if prepared.network.intercepts() && prepared.ca.is_none() {
         prepared.ca = Some(network::ca::generate()?);
         prepared.ca_trusted = false;
     }
@@ -310,7 +312,7 @@ fn untrusted_ca(network: &VmNetwork) -> Option<&network::ca::CaPem> {
     network
         .ca
         .as_ref()
-        .filter(|_| network.network.egress.intercepts() && !network.ca_trusted)
+        .filter(|_| network.network.intercepts() && !network.ca_trusted)
 }
 
 async fn run_trust(
@@ -413,17 +415,4 @@ pub async fn after_fork(
     handle: &crate::backend::VmHandle,
 ) -> Result<(), ApiError> {
     trust_before_command(s, vm_id, handle).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_network_written_as_blast_rules_has_no_policy() {
-        let mut network = Network::default();
-        assert!(held_policy(&network).is_ok());
-        network.egress.default = spec::Action::Deny;
-        assert!(held_policy(&network).is_err());
-    }
 }

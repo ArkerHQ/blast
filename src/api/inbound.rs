@@ -177,7 +177,7 @@ async fn refusal(
                 ApiError::bad_request(format!("{CALLER_HEADER} is not a caller"))
             })?),
         };
-    if caller.is_none() && rules.inbound.allows_everything() {
+    if caller.is_none() && rules.rules.is_empty() {
         return Ok(None);
     }
     // `vm_state` is the VM's API state.
@@ -187,10 +187,11 @@ async fn refusal(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next())
         .and_then(|ip| ip.trim().parse().ok());
-    Ok(super::network::inbound_refusal(rules.inbound.decide(
+    Ok(super::network::inbound_refusal(rules.decide_inbound(
         &InboundRequest {
             port,
-            caller,
+            // A caller no control plane names reaches only what anyone may.
+            caller: caller.unwrap_or(Caller::Anonymous),
             ip,
             running,
             headers,

@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use super::{error::ApiError, handlers::*, runs::handle_run, types::ForkRequest};
 use crate::{
     backend::{Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle},
-    network::spec::HostName,
     snapshot::{SnapshotStore, Storage},
     store::{RunStore, Store, VmRecord, VmState},
     worker::{client::ControlPlane, records::Records},
@@ -41,7 +40,7 @@ impl VmBackend for SlowBackend {
         _image: &str,
         _resources: &Resources,
         _registry_auth: Option<&RegistryAuth>,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         Ok(VmHandle {
             id: ulid::Ulid::new().to_string(),
@@ -52,7 +51,7 @@ impl VmBackend for SlowBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let forking = self.forking.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_forking.fetch_max(forking, Ordering::SeqCst);
@@ -117,7 +116,7 @@ impl VmBackend for SlowBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }
@@ -763,6 +762,39 @@ async fn a_drain_releases_a_vm_whose_answer_nobody_reads() {
     released(&s, &vm_id).await;
 }
 
+#[tokio::test]
+async fn a_caller_no_control_plane_names_is_anonymous_to_a_vm_with_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let s = app(dir.path(), backend.clone());
+    let vm_id = stalled_guest_port(&s, &backend).await;
+    let network = serde_json::from_value(serde_json::json!({"rules": {"r": {
+        "type": "outbound", "priority": 1, "action": "deny"}}}))
+    .unwrap();
+    s.networks
+        .adopt(
+            &vm_id,
+            crate::network::VmNetwork {
+                network,
+                ..crate::network::VmNetwork::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let unnamed = super::inbound::relay(&s, port_request(&vm_id))
+        .await
+        .unwrap();
+    let mut owner = port_request(&vm_id);
+    owner
+        .headers_mut()
+        .insert("blast-caller", "owner".parse().unwrap());
+    let named = super::inbound::relay(&s, owner).await.unwrap();
+
+    assert_eq!(unnamed.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(named.status(), axum::http::StatusCode::OK);
+}
+
 /// What the decider answers a flow of the machine with `token` to `dst`.
 async fn decided(address: &str, token: &str, dst: &str) -> u8 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -803,10 +835,8 @@ async fn a_vms_flows_are_decided_by_the_rules_it_has_when_they_open() {
 
     let rules = |revision| {
         serde_json::from_value::<crate::network::Network>(serde_json::json!({
-            "egress": {
-                "default": "deny",
-                "rules": [{ "action": "allow", "cidrs": ["192.0.2.0/24"], "ports": [[443, 443]] }]
-            },
+            "rules": {"api": {"type": "outbound", "priority": 1,
+                "match": {"ips": ["192.0.2.0/24"], "ports": [443]}, "action": "allow"}},
             "revision": revision
         }))
         .unwrap()
@@ -873,6 +903,7 @@ async fn answered(client: &mut tokio::net::TcpStream, status: &str, body: &str) 
 }
 
 #[tokio::test]
+#[allow(clippy::literal_string_with_formatting_args)]
 async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     use tokio::io::AsyncWriteExt;
     // The upstream answers with the authorization it was sent, at an address
@@ -905,22 +936,17 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     let s = app(dir.path(), Arc::default());
     let vm_id = add_source(&s, None).await;
     let network: crate::network::Network = serde_json::from_value(serde_json::json!({
-        "egress": {
-            "default": "deny",
-            "rules": [
-                { "action": "deny", "http": { "paths": [{ "path": "/blocked", "below": true }] } },
-                {
-                    "action": "allow",
-                    "hosts": [{ "name": "localhost" }],
-                    "http": {
-                        "methods": ["POST"],
-                        "set_headers": { "authorization": "Bearer injected" },
-                        "remove_headers": ["x-drop"]
-                    }
-                },
-                { "action": "allow", "hosts": [{ "name": "localhost" }] }
-            ]
-        }
+        "rules": {
+            "blocked": {"type": "outbound", "priority": 3,
+                "match": {"paths": ["/blocked", "/blocked/*"]}, "action": "deny"},
+            "key": {"type": "outbound", "priority": 2,
+                "match": {"hosts": ["localhost"], "methods": ["POST"]},
+                "action": {"rewrite": {"headers": {"authorization": "Bearer ${secret:KEY}"},
+                    "remove_headers": ["x-drop"]}}},
+            "localhost": {"type": "outbound", "priority": 1,
+                "match": {"hosts": ["localhost"]}, "action": "allow"}
+        },
+        "secrets": {"KEY": "injected"}
     }))
     .unwrap();
     s.networks
@@ -950,7 +976,9 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     ));
     answered(&mut client, "HTTP/1.1 200", "Bearer injected").await;
     client
-        .write_all(b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer guest\r\n\r\n")
+        .write_all(
+            b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer guest\r\n\r\n",
+        )
         .await
         .unwrap();
     answered(&mut client, "HTTP/1.1 200", "Bearer guest").await;

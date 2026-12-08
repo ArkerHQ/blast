@@ -19,7 +19,7 @@ use crate::{
     admission::CapacityError,
     backend::{Ended, Exec, Resources, Stdout, VmBackend, VmHandle},
     config::Config,
-    network::{policy::Change, spec::HostName},
+    network::policy::Change,
     snapshot::{SnapshotStore, TransientSnapshot},
     store::{RunState, RunStore, Store, VmRecord, VmState},
     worker::records::{Activity, Records},
@@ -312,9 +312,7 @@ pub async fn vm_object(s: &AppState, rec: VmRecord) -> Vm {
             disk_mib: rec.resources.disk_mib,
         },
         network: VmNetwork::default(),
-        policies: super::network::held_policy(&s.networks.rules(&rec.vm_id).await)
-            .map(|policy| policy.vm_policies())
-            .ok(),
+        policies: s.networks.rules(&rec.vm_id).await.vm_policies(),
         pool_id: s.pool_id.clone(),
         vm_id: rec.vm_id,
     }
@@ -361,6 +359,7 @@ pub async fn post_fork(
         serde_json::from_value(body).map_err(|error| ApiError::bad_request(error.to_string()))?;
     req.recorded = Some(recorded);
     req.api_key_id = caller_key(&headers);
+    req.reading = super::network::match_reading(&headers)?;
     let vm_id = headers
         .get(VM_ID_HEADER)
         .map(|v| v.to_str().map(str::to_owned))
@@ -635,11 +634,17 @@ async fn fork_with_network(
     resources: &Resources,
 ) -> Result<VmHandle, ApiError> {
     let source_vm_id = source.as_ref().map(|(src, _)| src.vm_id.as_str());
-    if let Some(change) = req.policy_change.take() {
-        req.network = Some(super::network::fork_policy_network(s, source_vm_id, &change).await?);
+    if req.network.is_none() {
+        req.network = super::network::fork_policy_network(
+            s,
+            source_vm_id,
+            req.policy_change.take(),
+            req.reading,
+        )
+        .await;
     }
     super::network::before_fork(s, vm_id, source_vm_id, req.network.take()).await?;
-    let resolvable = s.networks.rules(vm_id).await.egress.resolvable;
+    let resolvable = s.networks.rules(vm_id).await.resolvable;
     let forked =
         resolve_fork_handle(s, req, source, arrived, resources, resolvable.as_deref()).await;
     if forked.is_err() {
@@ -828,7 +833,7 @@ async fn resolve_fork_handle(
     source: Option<(&VmRecord, OwnedMutexGuard<()>)>,
     arrived: Instant,
     resources: &Resources,
-    resolvable: Option<&[HostName]>,
+    resolvable: Option<&[String]>,
 ) -> Result<VmHandle, ApiError> {
     let Some((src, source_guard)) = source else {
         let image = req.image.as_deref().unwrap_or_default();
@@ -974,6 +979,7 @@ async fn end_active_runs(s: &AppState, vm_id: &str) -> Result<(), ApiError> {
 pub async fn patch_vm(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
+    headers: HeaderMap,
     Json(patch): Json<serde_json::Value>,
 ) -> ApiResult<Vm> {
     find_vm(&s, &vm_id).await?;
@@ -994,7 +1000,8 @@ pub async fn patch_vm(
     }
     if let Some(policies) = fields.get("policies").filter(|p| !p.is_null()) {
         let change = Change::parse(policies).map_err(super::network::policy_refusal)?;
-        super::network::change_policy(&s, &vm_id, &change).await?;
+        let reading = super::network::match_reading(&headers)?;
+        super::network::change_policy(&s, &vm_id, &change, reading).await?;
     }
     Ok(Json(vm_object(&s, find_vm(&s, &vm_id).await?).await))
 }
@@ -1266,7 +1273,7 @@ pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle
                 .check_backend_tag(vm_id, s.backend.kind())
                 .await?;
             admit().await?;
-            let names = s.networks.rules(vm_id).await.egress.resolvable;
+            let names = s.networks.rules(vm_id).await.resolvable;
             match s
                 .backend
                 .resume(&snap, &vm.resources, names.as_deref())
