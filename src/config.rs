@@ -54,9 +54,11 @@ pub enum BackendConfig {
         #[serde(default = "default_smolvm_binary")]
         binary: PathBuf,
         /// Start every machine with mediated egress, so its outbound
-        /// connections are decided by its network rules. It needs a `SmolVM`
-        /// whose virtio-net machines keep their port forwarder, or requests
-        /// to servers on a guest's loopback cannot reach them.
+        /// connections are decided by its network rules. Its machines are
+        /// started with `SmolVM`'s auto ports, which keep their guest ports
+        /// reachable and also publish each guest TCP port at or above 1024
+        /// on the host's loopback: a process on the host reaches those
+        /// without the VM's inbound rules.
         #[serde(default)]
         mediated_egress: bool,
     },

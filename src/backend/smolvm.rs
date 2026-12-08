@@ -67,6 +67,9 @@ pub struct SmolvmBackend {
     /// The decider every machine's outbound TCP is put to; see
     /// [`crate::network::decider`].
     egress: Option<Arc<crate::network::decider::EgressBinding>>,
+    /// What every machine is created with to keep its guest ports reachable
+    /// under mediated egress; see [`AUTO_PORTS`].
+    auto_ports: Vec<String>,
 }
 
 /// `SmolVM`'s guest agent serves this many connections at once (its
@@ -78,8 +81,10 @@ const AGENT_CONNECTIONS: usize = 8;
 /// `SmolVM` serves a machine's port-forward socket
 /// ([`SmolvmBackend::connect_port`]) on its virtio-net backend only with auto
 /// ports on. They also publish the guest's listening ports at or above 1024
-/// on the host's loopback.
+/// on the host's loopback, which is left free of this worker's own, so a
+/// machine left running when the worker stopped cannot take them.
 const AUTO_PORTS: &str = "--auto-ports";
+const AUTO_PORTS_EXCLUDE: &str = "--auto-ports-exclude";
 
 /// Every address but the host's own, which a machine under mediated egress
 /// is given to reach: an allow list of its own is what lets the names it
@@ -223,12 +228,26 @@ impl SmolvmBackend {
             exec_slots: Mutex::default(),
             pruning: Arc::default(),
             egress: None,
+            auto_ports: Vec::new(),
         }
     }
 
-    /// Starts every machine with mediated egress, decided by `binding`.
+    /// Starts every machine with mediated egress, decided by `binding`. The
+    /// worker also listens on `own_ports` of the host's loopback.
     #[must_use]
-    pub fn with_egress(mut self, binding: Arc<crate::network::decider::EgressBinding>) -> Self {
+    pub fn with_egress(
+        mut self,
+        binding: Arc<crate::network::decider::EgressBinding>,
+        own_ports: &[u16],
+    ) -> Self {
+        self.auto_ports = std::iter::once(AUTO_PORTS.to_owned())
+            .chain(
+                own_ports
+                    .iter()
+                    .chain([&binding.port()])
+                    .flat_map(|port| [AUTO_PORTS_EXCLUDE.to_owned(), port.to_string()]),
+            )
+            .collect();
         self.egress = Some(binding);
         self
     }
@@ -552,8 +571,8 @@ impl VmBackend for SmolvmBackend {
             // TSI cannot start under mediated egress.
             create.extend(["--net-backend", "virtio-net"]);
             create.extend(allow_list.iter().map(String::as_str));
-            create.push(AUTO_PORTS);
         }
+        create.extend(self.auto_ports.iter().map(String::as_str));
         let run_result: Result<()> = async {
             Self::check(
                 self.smolvm_env(&create, cred_file.as_deref()).await?,
@@ -600,9 +619,7 @@ impl VmBackend for SmolvmBackend {
         // size of its source; there is no path to deliver anything else.
         let checkpoint = checkpoint_path.to_string_lossy();
         let mut create = vec!["machine", "create", "--name", &id, "--from", &checkpoint];
-        if self.egress.is_some() {
-            create.push(AUTO_PORTS);
-        }
+        create.extend(self.auto_ports.iter().map(String::as_str));
         Self::check(self.smolvm(&create).await?, "smolvm create --from")?;
         // Before it starts, so its first lookup is judged by them: the
         // checkpoint carries its source's names, or none, and a fork that
