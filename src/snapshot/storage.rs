@@ -525,6 +525,15 @@ impl SnapshotStore {
     /// Drops a VM's worker-local checkpoint after its durable copy commits.
     /// Only shared storage may do this: local-only storage is part of this
     /// worker's disk allocation and remains the sole resumable copy.
+    /// Records the local snapshot as stored generation `generation`, which
+    /// a resume on this worker then takes instead of downloading it.
+    pub async fn keep_local_generation(&self, vm_id: &str, generation: &str) -> Result<()> {
+        check_vm_id(vm_id)?;
+        fs::write(self.snap_dir(vm_id).join(LOCAL_GENERATION_FILE), generation)
+            .await
+            .context("record the local snapshot's generation")
+    }
+
     pub async fn release_local_snapshot(&self, vm_id: &str) -> Result<()> {
         if !self.shared_storage {
             bail!("cannot release a checkpoint without shared storage");
