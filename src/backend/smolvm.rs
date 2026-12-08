@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -445,6 +444,7 @@ impl SmolvmBackend {
 
     /// The directory `SmolVM` keeps `machine`'s sockets in, named by a hash of
     /// its name.
+    #[cfg(unix)]
     fn machine_dir(&self, machine: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         let hash = hex::encode(&Sha256::digest(machine.as_bytes())[..8]);
@@ -464,7 +464,7 @@ impl SmolvmBackend {
             let host = self.relay_port(vm, fresh).await?;
             let answered = async {
                 let mut stream =
-                    tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, host)).await?;
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, host)).await?;
                 stream.write_all(format!("{port}\n").as_bytes()).await?;
                 let mut reply = Vec::new();
                 while !reply.ends_with(b"\n") && reply.len() < 16 {
