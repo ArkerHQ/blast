@@ -122,11 +122,11 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           <a href="/docs/orchestration" className="link">
             Orchestration
           </a>
-          ), decided before the VM is started for them. Without rules, every
-          request is let through. With rules, a request is from the VM&apos;s
-          owner, another caller or an anonymous one, as the control plane
-          says in the <code>blast-caller</code> header; one without it is
-          anonymous. With no inbound <code>allow</code>, only the owner
+          ), decided before the VM is started for them. A request to a VM
+          without rules that has no <code>blast-caller</code> header is let
+          through. Otherwise a request is from the VM&apos;s owner, another
+          caller or an anonymous one, as the control plane says in the{" "}
+          <code>blast-caller</code> header; one without it is anonymous. With no inbound <code>allow</code>, only the owner
           reaches a port; otherwise only the ports an <code>allow</code>{" "}
           names, open to anyone unless its <code>auth</code> is{" "}
           <code>"arker"</code>. Rules then match on <code>ports</code>, the
@@ -153,7 +153,9 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
 
         <h2 id="writes">Writes and forks</h2>
         <p>
-          A read returns the rules with their <code>revision</code>; a write
+          A read returns the rules with their <code>revision</code>, and the
+          secrets and header values as stored, which the policy routes below
+          mask as <code>***</code>; a write
           with <code>If-Match: &lt;revision&gt;</code> is refused with 412{" "}
           <code>precondition_failed</code> if another write came in between.
           A fork takes its rules from <code>network</code> in the fork

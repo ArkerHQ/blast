@@ -459,6 +459,9 @@ impl SmolvmBackend {
     #[cfg(unix)]
     async fn connect_relayed(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if RELAY.is_empty() {
+            bail!("this BLAST build has no in-VM relay, which only a Linux build embeds");
+        }
         let mut fresh = false;
         loop {
             let host = self.relay_port(vm, fresh).await?;
