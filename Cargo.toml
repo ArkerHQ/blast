@@ -50,7 +50,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
 policy-match = { path = "policy-match" }
-# The policy types, generated from the Arker API's public contract.
+# The policy types, generated from the control plane API's public contract.
 typify = "=0.7.0"
 
 [target.'cfg(windows)'.dependencies]

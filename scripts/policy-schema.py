@@ -1,8 +1,8 @@
 """Write src/network/policy.schema.json, the JSON Schema BLAST's policy types
-are generated from: the Arker API's `PolicyRule` and every schema it refers
+are generated from: the control plane API's `PolicyRule` and every schema it refers
 to, taken from the public contract.
 
-    python3 scripts/policy-schema.py <arker-sdk>/openapi.json
+    python3 scripts/policy-schema.py <sdk>/openapi.json
 """
 
 import json

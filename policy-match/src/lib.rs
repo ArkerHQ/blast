@@ -1,5 +1,5 @@
 //! How a network policy's `hosts` and `paths` entries match a connection or a
-//! request. One definition, read by BLAST and by Arker's own workers, so a
+//! request. One definition, read by BLAST and by the control plane's own workers, so a
 //! policy matches the same names and paths wherever its VM runs.
 
 mod host;

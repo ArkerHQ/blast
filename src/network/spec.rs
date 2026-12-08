@@ -1,5 +1,5 @@
 //! A VM's network, and what it decides. `rules` and `secrets` are its network
-//! policy as the Arker API writes one ([`super::policy`]): outbound rules
+//! policy as the control plane's API writes one ([`super::policy`]): outbound rules
 //! decide the VM's connections and, for a rule on requests, each request on
 //! them; inbound rules decide the requests to its ports. `reading` is how
 //! their hosts and paths match. `schedule` acts on the VM itself at set

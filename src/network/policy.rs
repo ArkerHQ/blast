@@ -1,4 +1,4 @@
-//! A VM's network policy rules, in the Arker API's own types (`PolicyRule` in
+//! A VM's network policy rules, in the control plane API's own types (`PolicyRule` in
 //! its public `openapi.json`), generated from `policy.schema.json`, which
 //! `scripts/policy-schema.py` writes from that contract. BLAST enforces a
 //! subset: outbound and inbound rules on ports, addresses, hosts, methods,

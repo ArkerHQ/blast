@@ -65,8 +65,8 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
 
         <h2 id="rules">Rules</h2>
         <p>
-          <code>rules</code> and <code>secrets</code> are an Arker network
-          policy, in the Arker API&apos;s own shape (its{" "}
+          <code>rules</code> and <code>secrets</code> are a network
+          policy, in the control plane API&apos;s own shape (its{" "}
           <code>PolicyRule</code>), keyed by rule id. Rules are evaluated
           highest <code>priority</code> first and the first that matches
           decides; the fields a <code>match</code> names must all match, and
@@ -129,7 +129,7 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           anonymous. With no inbound <code>allow</code>, only the owner
           reaches a port; otherwise only the ports an <code>allow</code>{" "}
           names, open to anyone unless its <code>auth</code> is{" "}
-          <code>arker</code>. Rules then match on <code>ports</code>, the
+          <code>"arker"</code>. Rules then match on <code>ports</code>, the
           caller&apos;s address (<code>ips</code>), <code>headers</code> and{" "}
           <code>vm_state</code> (<code>idle</code> or <code>running</code>{" "}
           when the request arrives). A request a deny on{" "}
@@ -158,7 +158,7 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           <code>precondition_failed</code> if another write came in between.
           A fork takes its rules from <code>network</code> in the fork
           request, or else from its source, whose CA its guest already
-          trusts. The Arker API&apos;s own policy routes (<code>policies</code>{" "}
+          trusts. The control plane API&apos;s own policy routes (<code>policies</code>{" "}
           on a fork or <code>PATCH /v1/vms/{"{id}"}</code>, and{" "}
           <code>/v1/vms/{"{id}"}/policies</code>) change the same rules.
         </p>
