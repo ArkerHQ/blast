@@ -555,14 +555,13 @@ fn check_rule(rule: &Rule, at: &dyn Fn(String) -> Refusal) -> Result<()> {
 
 fn check_inbound(rule: &Rule, at: &dyn Fn(String) -> Refusal) -> Result<()> {
     let m = &rule.matches;
+    if m.hosts.is_some() {
+        return Err(at("inbound rules cannot use `hosts`".to_owned()));
+    }
     for (field, used) in [
-        ("hosts", m.hosts.is_some()),
         ("methods", m.methods.is_some()),
         ("paths", m.paths.is_some()),
     ] {
-        if used && field == "hosts" {
-            return Err(at("inbound rules cannot use `hosts`".to_owned()));
-        }
         if used {
             return Err(unsupported(field));
         }

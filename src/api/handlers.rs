@@ -19,13 +19,11 @@ use crate::{
     admission::CapacityError,
     backend::{Ended, Exec, Resources, Stdout, VmBackend, VmHandle},
     config::Config,
-    network::spec::HostName,
+    network::{policy::Change, spec::HostName},
     snapshot::{SnapshotStore, TransientSnapshot},
     store::{RunState, RunStore, Store, VmRecord, VmState},
     worker::records::{Activity, Records},
 };
-
-use crate::network::policy::Change;
 
 use super::{error::ApiError, sync::Uploads, types::*};
 

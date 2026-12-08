@@ -107,9 +107,19 @@ pub async fn fork_policy_network(
     Ok(policy.network(&held))
 }
 
-/// The policy a VM's network keeps.
+/// The policy a VM's network keeps. A network written as BLAST rules has no
+/// policy, and is refused rather than read as an empty one.
 pub fn held_policy(network: &Network) -> Result<Policy, ApiError> {
-    Policy::from_document(&network.document).map_err(|_| {
+    let written_as_rules = network.document.is_null()
+        && (network.egress != spec::Egress::default()
+            || network.inbound != spec::Inbound::default()
+            || !network.schedule.is_empty());
+    let policy = if written_as_rules {
+        None
+    } else {
+        Policy::from_document(&network.document).ok()
+    };
+    policy.ok_or_else(|| {
         ApiError::unsupported(
             Some("network_policy"),
             "the VM's network rules were written as BLAST rules, not as a policy",
@@ -403,4 +413,17 @@ pub async fn after_fork(
     handle: &crate::backend::VmHandle,
 ) -> Result<(), ApiError> {
     trust_before_command(s, vm_id, handle).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_network_written_as_blast_rules_has_no_policy() {
+        let mut network = Network::default();
+        assert!(held_policy(&network).is_ok());
+        network.egress.default = spec::Action::Deny;
+        assert!(held_policy(&network).is_err());
+    }
 }
