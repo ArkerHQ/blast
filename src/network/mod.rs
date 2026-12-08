@@ -11,6 +11,7 @@
 pub mod ca;
 pub mod decider;
 pub mod intercept;
+pub mod policy;
 pub mod schedule;
 pub mod spec;
 

@@ -25,6 +25,8 @@ use crate::{
     worker::records::{Activity, Records},
 };
 
+use crate::network::policy::Change;
+
 use super::{error::ApiError, sync::Uploads, types::*};
 
 #[derive(Clone)]
@@ -312,6 +314,9 @@ pub async fn vm_object(s: &AppState, rec: VmRecord) -> Vm {
             disk_mib: rec.resources.disk_mib,
         },
         network: VmNetwork::default(),
+        policies: super::network::held_policy(&s.networks.rules(&rec.vm_id).await)
+            .map(|policy| policy.vm_policies())
+            .ok(),
         pool_id: s.pool_id.clone(),
         vm_id: rec.vm_id,
     }
@@ -337,8 +342,9 @@ pub async fn post_fork(
     Json(mut body): Json<serde_json::Value>,
 ) -> ApiResult<Vm> {
     // Recorded without the registry credentials, which are used for one pull
-    // and kept nowhere, or the network rules, whose headers can hold secrets.
-    let withheld: Vec<_> = ["registry_auth", "network"]
+    // and kept nowhere, or the network rules and policy, which can hold
+    // secrets.
+    let withheld: Vec<_> = ["registry_auth", "network", "policies"]
         .into_iter()
         .filter_map(|name| {
             let value = body.as_object_mut()?.remove(name)?;
@@ -429,10 +435,9 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
             "durable VMs are not supported",
         ));
     }
-    if non_empty(&req.policies) {
-        return Err(ApiError::unsupported(
-            Some("network_policy"),
-            "network policies are not supported",
+    if non_empty(&req.policies) && req.network.is_some() {
+        return Err(ApiError::bad_request(
+            "a fork takes `policies` or `network`, not both",
         ));
     }
     if req.resources.as_ref().is_some_and(|r| non_empty(&r.vgpu)) {
@@ -460,6 +465,16 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
         }
     }
     Ok(())
+}
+
+/// The change to its source's policy a fork asks for, if any.
+fn fork_policy_change(req: &ForkRequest) -> Result<Option<Change>, ApiError> {
+    req.policies
+        .as_ref()
+        .filter(|policies| !policies.is_null())
+        .map(Change::parse)
+        .transpose()
+        .map_err(super::network::policy_refusal)
 }
 
 /// The shape a fork gets: what it asks for, else its source's, else the
@@ -505,6 +520,7 @@ pub async fn handle_fork(
     let _mutation = begin_mutation(s).await?;
     check_fork_supported(s, &req)?;
     check_fork_source(&req)?;
+    req.policy_change = fork_policy_change(&req)?;
     let vm_id = s
         .control_plane
         .allocate_vm_id(vm_id)
@@ -620,13 +636,11 @@ async fn fork_with_network(
     arrived: Instant,
     resources: &Resources,
 ) -> Result<VmHandle, ApiError> {
-    super::network::before_fork(
-        s,
-        vm_id,
-        source.as_ref().map(|(src, _)| src.vm_id.as_str()),
-        req.network.take(),
-    )
-    .await?;
+    let source_vm_id = source.as_ref().map(|(src, _)| src.vm_id.as_str());
+    if let Some(change) = req.policy_change.take() {
+        req.network = Some(super::network::fork_policy_network(s, source_vm_id, &change).await?);
+    }
+    super::network::before_fork(s, vm_id, source_vm_id, req.network.take()).await?;
     let resolvable = s.networks.rules(vm_id).await.egress.resolvable;
     let forked =
         resolve_fork_handle(s, req, source, arrived, resources, resolvable.as_deref()).await;
@@ -958,18 +972,33 @@ async fn end_active_runs(s: &AppState, vm_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// A VM is as it was forked: nothing about it can be changed in place.
+/// A VM's network policy can be changed in place; nothing else about it can.
 pub async fn patch_vm(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
     Json(patch): Json<serde_json::Value>,
 ) -> ApiResult<Vm> {
     find_vm(&s, &vm_id).await?;
-    Err(if patch.get("resources").is_some_and(|r| !r.is_null()) {
-        ApiError::unsupported(Some("resize"), "resizing a VM is not supported")
-    } else {
-        ApiError::unsupported(Some("vm_update"), "updating a VM is not supported")
-    })
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("the update must be an object"))?;
+    if fields.get("resources").is_some_and(|r| !r.is_null()) {
+        return Err(ApiError::unsupported(
+            Some("resize"),
+            "resizing a VM is not supported",
+        ));
+    }
+    if fields.keys().any(|name| name != "policies") {
+        return Err(ApiError::unsupported(
+            Some("vm_update"),
+            "only a VM's `policies` can be updated",
+        ));
+    }
+    if let Some(policies) = fields.get("policies").filter(|p| !p.is_null()) {
+        let change = Change::parse(policies).map_err(super::network::policy_refusal)?;
+        super::network::change_policy(&s, &vm_id, &change).await?;
+    }
+    Ok(Json(vm_object(&s, find_vm(&s, &vm_id).await?).await))
 }
 
 pub async fn list_vms(State(s): State<AppState>) -> ApiResult<ListVmsResponse> {

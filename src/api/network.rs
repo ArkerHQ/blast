@@ -17,7 +17,11 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 
 use crate::{
     backend::{Ended, Exec, Stdout},
-    network::{self, spec, Conflict, Network, VmNetwork},
+    network::{
+        self,
+        policy::{Change, Policy, Refusal},
+        spec, Conflict, Network, VmNetwork,
+    },
 };
 
 pub async fn get_network(
@@ -45,18 +49,105 @@ pub async fn put_network(
                 .ok_or_else(|| ApiError::bad_request("If-Match must be a revision"))
         })
         .transpose()?;
-    let _mutation = begin_mutation(&s).await?;
-    let _vm = lock_vm(&s, &vm_id).await;
+    let written = write_network(&s, &vm_id, expected, |_| Ok(network)).await?;
+    Ok(Json(written.network))
+}
+
+/// `GET /vms/{vm_id}/policies`: the VM's policy as the API's deprecated
+/// `PolicyDoc`.
+pub async fn get_policies(
+    State(s): State<AppState>,
+    Path(vm_id): Path<String>,
+) -> ApiResult<serde_json::Value> {
     find_vm(&s, &vm_id).await?;
-    check(&s, &network)?;
-    let held = s.networks.get(&vm_id).await.unwrap_or_default();
+    Ok(Json(
+        held_policy(&s.networks.rules(&vm_id).await)?.policy_doc(),
+    ))
+}
+
+/// `PUT /vms/{vm_id}/policies`: replaces the VM's policy with the API's
+/// deprecated `PolicyWriteRequest`.
+pub async fn put_policies(
+    State(s): State<AppState>,
+    Path(vm_id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<serde_json::Value> {
+    let change = Change::parse_replacement(&body).map_err(policy_refusal)?;
+    let written = change_policy(&s, &vm_id, &change).await?;
+    Ok(Json(held_policy(&written.network)?.policy_doc()))
+}
+
+/// Writes `change` over the VM's policy and applies the result at once.
+pub async fn change_policy(
+    s: &AppState,
+    vm_id: &str,
+    change: &Change,
+) -> Result<VmNetwork, ApiError> {
+    write_network(s, vm_id, None, |held| {
+        let policy = change
+            .apply(&held_policy(&held.network)?)
+            .map_err(policy_refusal)?;
+        Ok(policy.network(&held.network))
+    })
+    .await
+}
+
+/// The network a fork with the policy change `change` starts with: its
+/// source's policy, if any, with the change applied.
+pub async fn fork_policy_network(
+    s: &AppState,
+    source_vm_id: Option<&str>,
+    change: &Change,
+) -> Result<Network, ApiError> {
+    let held = match source_vm_id {
+        Some(source) => s.networks.rules(source).await,
+        None => Network::default(),
+    };
+    let policy = change.apply(&held_policy(&held)?).map_err(policy_refusal)?;
+    Ok(policy.network(&held))
+}
+
+/// The policy a VM's network keeps.
+pub fn held_policy(network: &Network) -> Result<Policy, ApiError> {
+    Policy::from_document(&network.document).map_err(|_| {
+        ApiError::unsupported(
+            Some("network_policy"),
+            "the VM's network rules were written as BLAST rules, not as a policy",
+        )
+    })
+}
+
+pub fn policy_refusal(refusal: Refusal) -> ApiError {
+    match refusal {
+        Refusal::Invalid(message) => ApiError::bad_request(message),
+        Refusal::Unsupported(field) => {
+            ApiError::unsupported(Some("network_policy"), Refusal::unsupported_message(&field))
+        }
+    }
+}
+
+/// Replaces a VM's network with what `make` makes of the one it holds, and
+/// applies it to the running VM at once. `expected` is the revision the
+/// write is for, when it names one.
+async fn write_network(
+    s: &AppState,
+    vm_id: &str,
+    expected: Option<u64>,
+    make: impl FnOnce(&VmNetwork) -> Result<Network, ApiError>,
+) -> Result<VmNetwork, ApiError> {
+    let _mutation = begin_mutation(s).await?;
+    let _vm = lock_vm(s, vm_id).await;
+    find_vm(s, vm_id).await?;
+    let held = s.networks.get(vm_id).await.unwrap_or_default();
+    let network = make(&held)?;
+    check(s, &network)?;
     // The names a running guest resolves change before the rules are kept,
     // so a machine that cannot take them refuses the write; a stopped one
     // takes them when it starts.
     let before = held.network.egress.resolvable.clone();
     let after = network.egress.resolvable.clone();
     let prepared = with_rules(held, network)?;
-    let running = s.store.get(&vm_id).await.and_then(|vm| vm.handle);
+    let running = s.store.get(vm_id).await.and_then(|vm| vm.handle);
     if let Some(handle) = running.as_ref().filter(|_| before != after) {
         s.backend
             .restrict_dns(handle, after.as_deref())
@@ -68,7 +159,7 @@ pub async fn put_network(
                 )
             })?;
     }
-    let written = match s.networks.put(&vm_id, prepared, expected).await {
+    let written = match s.networks.put(vm_id, prepared, expected).await {
         Ok(written) => written,
         Err(refused) => {
             if let Some(handle) = running.as_ref().filter(|_| before != after) {
@@ -84,9 +175,9 @@ pub async fn put_network(
         }
     };
     if untrusted_ca(&written).is_some() {
-        tokio::spawn(trust_in_background(s.clone(), vm_id));
+        tokio::spawn(trust_in_background(s.clone(), vm_id.to_owned()));
     }
-    Ok(Json(written.network))
+    Ok(written)
 }
 
 /// Makes the guest trust the VM's CA once its rules read requests. A write
@@ -256,6 +347,14 @@ pub fn inbound_refusal(verdict: spec::InboundVerdict) -> Option<axum::response::
         spec::InboundVerdict::Refused => (
             StatusCode::FORBIDDEN,
             serde_json::json!({ "code": "forbidden" }),
+        ),
+        spec::InboundVerdict::Unauthenticated => (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "code": "unauthorized" }),
+        ),
+        spec::InboundVerdict::Hidden => (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "code": "not_found", "resource": "vm" }),
         ),
     };
     let mut response = (status, Json(body)).into_response();

@@ -116,6 +116,44 @@ pub struct Inbound {
     /// A request no rule matches is refused rather than let through.
     #[serde(default)]
     pub restricted: bool,
+    /// Who may reach each port, for a request whose caller the control plane
+    /// names ([`Caller`]); a port not listed is closed to every caller. Absent,
+    /// only the VM's owner reaches any port. Requests that name no caller are
+    /// decided by the rules alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed: Option<BTreeMap<u16, Exposure>>,
+}
+
+/// Who a port is open to before the rules decide a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Exposure {
+    /// Any caller.
+    Open,
+    /// Only the VM's owner.
+    Owner,
+}
+
+/// Who sent an inbound request, as the control plane says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// Someone who may act for the VM.
+    Owner,
+    /// Someone known not to act for the VM.
+    Foreign,
+    Anonymous,
+}
+
+impl Caller {
+    /// The value of the control plane's `blast-caller` header.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "owner" => Some(Self::Owner),
+            "foreign" => Some(Self::Foreign),
+            "anonymous" => Some(Self::Anonymous),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +167,13 @@ pub struct InboundRule {
     pub cidrs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_state: Option<VmStateMatch>,
+    /// Header name to the values any one of which it must have, read as
+    /// [`HttpRule::headers`] reads them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, Vec<String>>,
+    /// Matches only a request from the VM's owner ([`Caller::Owner`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,15 +354,7 @@ pub fn validate(network: &Network) -> Result<(), String> {
             }
         }
     }
-    for (index, rule) in network.inbound.rules.iter().enumerate() {
-        check_cidrs(
-            rule.cidrs.as_deref(),
-            &format!("inbound.rules[{index}].cidrs"),
-        )?;
-        if rule.ports.iter().flatten().any(|port| *port == 0) {
-            return Err(format!("inbound.rules[{index}].ports: 0 is not a port"));
-        }
-    }
+    validate_inbound(&network.inbound)?;
     for (index, rule) in network.schedule.iter().enumerate() {
         let clocks = [
             rule.at.is_some(),
@@ -334,6 +371,31 @@ pub fn validate(network: &Network) -> Result<(), String> {
             humantime::parse_rfc3339_weak(at)
                 .map_err(|_| format!("schedule[{index}].at: `{at}` is not an RFC 3339 time"))?;
         }
+    }
+    Ok(())
+}
+
+fn validate_inbound(inbound: &Inbound) -> Result<(), String> {
+    for (index, rule) in inbound.rules.iter().enumerate() {
+        check_cidrs(
+            rule.cidrs.as_deref(),
+            &format!("inbound.rules[{index}].cidrs"),
+        )?;
+        if rule.ports.iter().flatten().any(|port| *port == 0) {
+            return Err(format!("inbound.rules[{index}].ports: 0 is not a port"));
+        }
+        if let Some(name) = rule
+            .headers
+            .keys()
+            .find(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err())
+        {
+            return Err(format!(
+                "inbound.rules[{index}].headers: `{name}` is not a header name"
+            ));
+        }
+    }
+    if inbound.exposed.iter().flatten().any(|(port, _)| *port == 0) {
+        return Err("inbound.exposed: 0 is not a port".to_owned());
     }
     Ok(())
 }
@@ -550,21 +612,31 @@ impl HttpRule {
                 reads(false) || reads(true)
             }
         });
-        let headers = self.headers.iter().all(|(name, values)| {
-            let mut sent = request.headers.get_all(name.as_str()).iter().peekable();
-            let listed = |value: &hyper::header::HeaderValue| {
-                value
-                    .to_str()
-                    .is_ok_and(|value| values.iter().any(|wanted| wanted == value))
-            };
-            if action == Action::Allow {
-                sent.peek().is_some() && sent.all(listed)
-            } else {
-                sent.any(listed)
-            }
-        });
-        method && path && headers
+        method && path && headers_match(&self.headers, request.headers, action)
     }
+}
+
+/// Every header named has a listed value: any of the values sent for a
+/// `deny`, each of them otherwise, since servers differ in which copy of a
+/// repeated header they read.
+fn headers_match(
+    wanted: &BTreeMap<String, Vec<String>>,
+    sent: &hyper::HeaderMap,
+    action: Action,
+) -> bool {
+    wanted.iter().all(|(name, values)| {
+        let mut sent = sent.get_all(name.as_str()).iter().peekable();
+        let listed = |value: &hyper::header::HeaderValue| {
+            value
+                .to_str()
+                .is_ok_and(|value| values.iter().any(|wanted| wanted == value))
+        };
+        if action == Action::Deny {
+            sent.any(listed)
+        } else {
+            sent.peek().is_some() && sent.all(listed)
+        }
+    })
 }
 
 impl Egress {
@@ -637,25 +709,48 @@ pub enum InboundVerdict {
     /// Refused by a rule on the VM's state.
     RefusedForState,
     Refused,
+    /// The port is open only to the VM's owner, and the caller named none.
+    Unauthenticated,
+    /// The caller is known not to act for the VM, which is refused as if it
+    /// did not exist.
+    Hidden,
+}
+
+/// One inbound request, as the rules read it.
+pub struct InboundRequest<'a> {
+    pub port: u16,
+    /// Who the control plane says sent it; `None` when it says nothing.
+    pub caller: Option<Caller>,
+    /// The caller's address.
+    pub ip: Option<IpAddr>,
+    pub running: bool,
+    pub headers: &'a hyper::HeaderMap,
 }
 
 impl Inbound {
-    pub fn decide(&self, port: u16, caller: Option<IpAddr>, running: bool) -> InboundVerdict {
+    pub fn decide(&self, request: &InboundRequest<'_>) -> InboundVerdict {
+        if let Some(caller) = request.caller {
+            if let Some(refused) = self.gate(request.port, caller) {
+                return refused;
+            }
+        }
         let matched = self.rules.iter().find(|rule| {
             rule.ports
                 .as_ref()
-                .map_or(true, |ports| ports.contains(&port))
+                .map_or(true, |ports| ports.contains(&request.port))
                 && rule.cidrs.as_ref().map_or(true, |cidrs| {
-                    caller.is_some_and(|ip| {
+                    request.ip.is_some_and(|ip| {
                         cidrs
                             .iter()
                             .filter_map(|cidr| Cidr::parse(cidr))
                             .any(|cidr| cidr.contains(ip))
                     })
                 })
-                && rule
-                    .vm_state
-                    .map_or(true, |state| (state == VmStateMatch::Running) == running)
+                && rule.vm_state.map_or(true, |state| {
+                    (state == VmStateMatch::Running) == request.running
+                })
+                && (!rule.owner || request.caller == Some(Caller::Owner))
+                && headers_match(&rule.headers, request.headers, rule.action)
         });
         match matched {
             Some(rule) if rule.action == Action::Allow => InboundVerdict::Allow,
@@ -664,6 +759,28 @@ impl Inbound {
             None if self.restricted => InboundVerdict::Refused,
             None => InboundVerdict::Allow,
         }
+    }
+
+    /// Whether `caller` may reach `port` at all, before the rules decide.
+    fn gate(&self, port: u16, caller: Caller) -> Option<InboundVerdict> {
+        let exposure = match &self.exposed {
+            None => Exposure::Owner,
+            Some(ports) => match ports.get(&port) {
+                Some(exposure) => *exposure,
+                None if caller == Caller::Foreign => return Some(InboundVerdict::Hidden),
+                None => return Some(InboundVerdict::Refused),
+            },
+        };
+        match (exposure, caller) {
+            (Exposure::Open, _) | (Exposure::Owner, Caller::Owner) => None,
+            (Exposure::Owner, Caller::Foreign) => Some(InboundVerdict::Hidden),
+            (Exposure::Owner, Caller::Anonymous) => Some(InboundVerdict::Unauthenticated),
+        }
+    }
+
+    /// Whether every request is let through whoever sends it.
+    pub fn allows_everything(&self) -> bool {
+        self.rules.is_empty() && !self.restricted && self.exposed.is_none()
     }
 }
 
@@ -978,47 +1095,136 @@ mod tests {
         assert!(!http(Action::Deny).matches(&request("/administrator"), Action::Deny));
     }
 
+    fn inbound_request(
+        port: u16,
+        caller: Option<Caller>,
+        ip: Option<IpAddr>,
+        running: bool,
+        headers: &hyper::HeaderMap,
+    ) -> InboundRequest<'_> {
+        InboundRequest {
+            port,
+            caller,
+            ip,
+            running,
+            headers,
+        }
+    }
+
+    fn inbound_rule(action: Action) -> InboundRule {
+        InboundRule {
+            action,
+            ports: None,
+            cidrs: None,
+            vm_state: None,
+            headers: BTreeMap::new(),
+            owner: false,
+        }
+    }
+
     #[test]
     fn an_inbound_deny_on_the_vm_state_is_told_apart() {
+        let none = hyper::HeaderMap::new();
         let inbound = Inbound {
             rules: vec![
                 InboundRule {
-                    action: Action::Deny,
-                    ports: None,
-                    cidrs: None,
                     vm_state: Some(VmStateMatch::Idle),
+                    ..inbound_rule(Action::Deny)
                 },
                 InboundRule {
-                    action: Action::Deny,
                     ports: Some(vec![9000]),
-                    cidrs: None,
-                    vm_state: None,
+                    ..inbound_rule(Action::Deny)
                 },
             ],
-            restricted: false,
+            ..Inbound::default()
         };
-        assert_eq!(
-            inbound.decide(8080, None, false),
-            InboundVerdict::RefusedForState
-        );
-        assert_eq!(inbound.decide(8080, None, true), InboundVerdict::Allow);
-        assert_eq!(inbound.decide(9000, None, true), InboundVerdict::Refused);
+        let decide =
+            |port, running| inbound.decide(&inbound_request(port, None, None, running, &none));
+        assert_eq!(decide(8080, false), InboundVerdict::RefusedForState);
+        assert_eq!(decide(8080, true), InboundVerdict::Allow);
+        assert_eq!(decide(9000, true), InboundVerdict::Refused);
         let only_8080 = Inbound {
             rules: vec![InboundRule {
-                action: Action::Allow,
                 ports: Some(vec![8080]),
                 cidrs: Some(vec!["203.0.113.0/24".into()]),
-                vm_state: None,
+                ..inbound_rule(Action::Allow)
             }],
             restricted: true,
+            exposed: None,
         };
-        let caller = Some("203.0.113.7".parse().unwrap());
-        assert_eq!(only_8080.decide(8080, caller, true), InboundVerdict::Allow);
+        let ip = Some("203.0.113.7".parse().unwrap());
+        let decide = |port, ip| only_8080.decide(&inbound_request(port, None, ip, true, &none));
+        assert_eq!(decide(8080, ip), InboundVerdict::Allow);
+        assert_eq!(decide(8081, ip), InboundVerdict::Refused);
+        assert_eq!(decide(8080, None), InboundVerdict::Refused);
+    }
+
+    #[test]
+    fn a_named_caller_reaches_only_the_ports_open_to_it() {
+        let none = hyper::HeaderMap::new();
+        let unexposed = Inbound::default();
+        let decide = |inbound: &Inbound, port, caller| {
+            inbound.decide(&inbound_request(port, Some(caller), None, true, &none))
+        };
         assert_eq!(
-            only_8080.decide(8081, caller, true),
+            decide(&unexposed, 8080, Caller::Owner),
+            InboundVerdict::Allow
+        );
+        assert_eq!(
+            decide(&unexposed, 8080, Caller::Anonymous),
+            InboundVerdict::Unauthenticated
+        );
+        assert_eq!(
+            decide(&unexposed, 8080, Caller::Foreign),
+            InboundVerdict::Hidden
+        );
+        let exposed = Inbound {
+            exposed: Some(BTreeMap::from([
+                (8080, Exposure::Open),
+                (9000, Exposure::Owner),
+            ])),
+            ..Inbound::default()
+        };
+        assert_eq!(
+            decide(&exposed, 8080, Caller::Anonymous),
+            InboundVerdict::Allow
+        );
+        assert_eq!(
+            decide(&exposed, 9000, Caller::Anonymous),
+            InboundVerdict::Unauthenticated
+        );
+        assert_eq!(decide(&exposed, 9000, Caller::Owner), InboundVerdict::Allow);
+        assert_eq!(
+            decide(&exposed, 3000, Caller::Owner),
             InboundVerdict::Refused
         );
-        assert_eq!(only_8080.decide(8080, None, true), InboundVerdict::Refused);
+        assert_eq!(
+            decide(&exposed, 3000, Caller::Foreign),
+            InboundVerdict::Hidden
+        );
+    }
+
+    #[test]
+    fn an_inbound_rule_on_a_header_matches_only_its_values() {
+        let inbound = Inbound {
+            rules: vec![InboundRule {
+                headers: BTreeMap::from([("x-token".to_owned(), vec!["t".to_owned()])]),
+                ..inbound_rule(Action::Allow)
+            }],
+            restricted: true,
+            exposed: None,
+        };
+        let decide = |values: &[&str]| {
+            let mut headers = hyper::HeaderMap::new();
+            for value in values {
+                headers.append("x-token", value.parse().unwrap());
+            }
+            inbound.decide(&inbound_request(8080, None, None, true, &headers))
+        };
+        assert_eq!(decide(&["t"]), InboundVerdict::Allow);
+        assert_eq!(decide(&[]), InboundVerdict::Refused);
+        assert_eq!(decide(&["u"]), InboundVerdict::Refused);
+        assert_eq!(decide(&["t", "u"]), InboundVerdict::Refused);
     }
 
     #[test]
