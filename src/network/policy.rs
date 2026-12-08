@@ -101,19 +101,10 @@ impl PolicyRule {
     }
 }
 
-/// What one rule is refused for.
+/// What one rule is refused for: a field BLAST does not enforce, or what
+/// it would otherwise enforce differently from how the rule reads. The
+/// rest of the contract's checks are the control plane's.
 pub fn check_rule(id: &str, rule: &PolicyRule) -> Result<()> {
-    let bytes = id.as_bytes();
-    let valid_id = (1..=64).contains(&bytes.len())
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && (bytes.iter())
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(b));
-    if !valid_id {
-        return Err(invalid(format!(
-            "rule id `{id}` must be 1 to 64 lowercase letters, digits, `.`, `_` or `-`, \
-             starting with a letter or digit"
-        )));
-    }
     let at = |message: String| invalid(format!("rule `{id}`: {message}"));
     let m = rule.criteria();
     let unenforced = [
@@ -130,30 +121,10 @@ pub fn check_rule(id: &str, rule: &PolicyRule) -> Result<()> {
         return Err(unsupported(field));
     }
     check_action(&rule.action, &at)?;
-    if rule.priority > MAX_PRIORITY {
-        return Err(at(format!("`priority` must be at most {MAX_PRIORITY}")));
-    }
-    let lists = [
-        ("ports", m.ports.as_ref().map(Vec::len)),
-        ("ips", m.ips.as_ref().map(Vec::len)),
-        ("hosts", m.hosts.as_ref().map(Vec::len)),
-        ("methods", m.methods.as_ref().map(Vec::len)),
-        ("paths", m.paths.as_ref().map(Vec::len)),
-    ];
-    if let Some((field, _)) = lists.iter().find(|(_, len)| *len == Some(0)) {
-        return Err(at(format!("`match.{field}` must not be empty")));
-    }
-    if m.ips.is_some() && m.hosts.is_some() {
-        return Err(at("`ips` and `hosts` are mutually exclusive".to_owned()));
-    }
+    // An address or host no matcher reads would leave its rule matching
+    // nothing, and so a deny unenforced.
     if let Some(ip) = m.ips.iter().flatten().find(|ip| Cidr::parse(ip).is_none()) {
         return Err(at(format!("`{ip}` is not an address or CIDR")));
-    }
-    if let Some(port) = m.ports.iter().flatten().find(|port| {
-        let (start, end) = port.bounds();
-        start > end
-    }) {
-        return Err(at(format!("{port:?} is not a port range")));
     }
     if let Some(host) = m
         .hosts
@@ -163,21 +134,13 @@ pub fn check_rule(id: &str, rule: &PolicyRule) -> Result<()> {
     {
         return Err(at(format!("`{host}` is not a host or `*.` host")));
     }
-    for path in m.paths.iter().flatten() {
-        if !path.starts_with('/') {
-            return Err(at(format!("path `{path}` must start with `/`")));
-        }
-        if path.trim_end_matches("/*").contains('*') {
-            return Err(unsupported("*"));
-        }
+    if (m.paths.iter().flatten()).any(|path| path.trim_end_matches("/*").contains('*')) {
+        return Err(unsupported("*"));
     }
-    for (name, values) in &m.headers {
-        check_header_name(name, &at)?;
-        if values.is_empty() {
-            return Err(at(format!("header `{name}` must list a value")));
-        }
+    for values in m.headers.values() {
         check_written_values(values, &at)?;
     }
+    // `auth` scopes any inbound rule it is on to the owner.
     if rule.auth.is_some() && !rule.opens_ports() {
         return Err(at(
             "`auth` is only for an inbound `allow` rule, which exposes its ports".to_owned(),
@@ -320,21 +283,6 @@ fn check_written_values<'v>(
         });
         if let Some(token) = filled {
             return Err(unsupported(&token));
-        }
-    }
-    Ok(())
-}
-
-/// What a set of rules is refused for together: two of a type sharing a
-/// priority, which leaves their order unsaid.
-pub fn check_ranks(rules: &BTreeMap<String, PolicyRule>) -> Result<()> {
-    let mut ranked = BTreeMap::new();
-    for (id, rule) in rules {
-        if let Some(other) = ranked.insert((rule.outbound(), rule.priority), id) {
-            return Err(invalid(format!(
-                "rules `{other}` and `{id}` have the same type and priority {}",
-                rule.priority
-            )));
         }
     }
     Ok(())
@@ -668,12 +616,8 @@ mod tests {
     fn what_cannot_be_applied_as_written_is_invalid() {
         for rules in [
             json!({"r": {"type": "inbound", "priority": 1, "match": {"ports": [[3000, 4000]]}, "action": "deny"}}),
-            json!({"r": {"type": "outbound", "priority": 1, "match": {"hosts": []}, "action": "allow"}}),
             json!({"r": {"type": "inbound", "priority": 1, "match": {"ports": [80], "headers": {"x": ["***"]}}, "action": "allow"}}),
-            json!({"R": {"type": "outbound", "priority": 1, "action": "allow"}}),
             json!({"r": {"type": "outbound", "priority": 1, "action": "allow", "extra": 1}}),
-            json!({"a": {"type": "outbound", "priority": 1, "action": "allow"},
-                   "b": {"type": "outbound", "priority": 1, "action": "deny"}}),
         ] {
             assert!(
                 matches!(written(&json!({"rules": rules})), Err(Refusal::Invalid(_))),

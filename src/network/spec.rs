@@ -153,7 +153,6 @@ pub fn validate(network: &Network) -> Result<(), Refusal> {
     for (id, rule) in &network.rules {
         policy::check_rule(id, rule)?;
     }
-    policy::check_ranks(&network.rules)?;
     if let Some(name) = network
         .secrets
         .iter()
