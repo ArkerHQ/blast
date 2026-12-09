@@ -11,6 +11,7 @@ const toc: TocItem[] = [
   { id: "inbound", text: "Inbound" },
   { id: "schedule", text: "Schedule" },
   { id: "writes", text: "Writes and forks" },
+  { id: "upgrading", text: "Upgrading from 0.1" },
   { id: "example", text: "Example" },
 ];
 
@@ -163,6 +164,15 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           trusts. The control plane API&apos;s own policy routes (<code>policies</code>{" "}
           on a fork or <code>PATCH /v1/vms/{"{id}"}</code>, and{" "}
           <code>/v1/vms/{"{id}"}/policies</code>) change the same rules.
+        </p>
+
+        <h2 id="upgrading">Upgrading from 0.1</h2>
+        <p>
+          0.2 reads a network 0.1 stored as one that refuses every outbound
+          connection and admits only the VM&apos;s owner, and logs a warning
+          naming the VM, until its network is written again. 0.1 cannot read
+          a network 0.2 stored: once 0.2 has written one, the worker cannot go
+          back to 0.1.
         </p>
 
         <h2 id="example">Example</h2>

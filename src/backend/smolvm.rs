@@ -1293,3 +1293,64 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod relay_tests {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn answers_ping(port: u16) -> bool {
+        let Ok(mut stream) = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        else {
+            return false;
+        };
+        let mut reply = [0; 5];
+        stream.write_all(b"ping\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
+            && &reply == b"pong\n"
+    }
+
+    /// Several first requests to a fresh VM each start the relay at once.
+    #[test]
+    fn relays_started_at_once_leave_a_port_file_naming_a_live_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("blast-relay");
+        std::fs::write(&exe, super::RELAY).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut failures = Vec::new();
+        for round in 0..20 {
+            let port_file = dir.path().join(format!("port-{round}"));
+            let detaches: Vec<_> = (0..4)
+                .map(|_| {
+                    let (exe, port_file) = (exe.clone(), port_file.clone());
+                    std::thread::spawn(move || {
+                        std::process::Command::new(exe)
+                            .arg("--detach")
+                            .arg(port_file)
+                            .output()
+                    })
+                })
+                .collect();
+            for detach in detaches {
+                let output = detach.join().unwrap().unwrap();
+                let printed = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u16>();
+                if !output.status.success() || !printed.is_ok_and(answers_ping) {
+                    failures.push(format!("round {round}: {output:?}"));
+                }
+            }
+            let named = std::fs::read_to_string(&port_file).unwrap_or_default();
+            if !named.trim().parse::<u16>().is_ok_and(answers_ping) {
+                failures.push(format!(
+                    "round {round}: the port file names no live relay: {named:?}"
+                ));
+            }
+        }
+        let _ = std::process::Command::new("pkill")
+            .arg("-f")
+            .arg(&exe)
+            .status();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}

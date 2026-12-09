@@ -154,6 +154,18 @@ pub fn validate(network: &Network) -> Result<(), Refusal> {
         policy::check_rule(id, rule)?;
     }
     policy::check_ranks(&network.rules)?;
+    for (id, rule) in &network.rules {
+        let Some(rewrite) = rule.rewrite() else {
+            continue;
+        };
+        for (name, value) in &rewrite.headers {
+            if hyper::header::HeaderValue::from_str(&network.rewritten(value)).is_err() {
+                return Err(invalid(format!(
+                    "rule `{id}`: header `{name}` is not a header value once its secrets are filled in"
+                )));
+            }
+        }
+    }
     if let Some(name) = network
         .secrets
         .iter()
@@ -640,6 +652,18 @@ mod tests {
         let verdict = |ip| deny.decide(&connection(ip, 443, Some("other.example.net")));
         assert_eq!(verdict("192.0.2.10"), ConnectionVerdict::Deny);
         assert_eq!(verdict("192.0.2.99"), ConnectionVerdict::Allow);
+    }
+
+    #[test]
+    fn a_header_a_secret_makes_invalid_is_refused_on_write() {
+        let mut rewrite = network(&json!({"r": {"type": "outbound", "priority": 1,
+            "match": {"hosts": ["api.example.com"]},
+            "action": {"rewrite": {"headers": {"authorization": "Bearer ${secret:K}"}}}}}));
+        assert!(validate(&rewrite).is_ok());
+        rewrite
+            .secrets
+            .insert("K".into(), "k\r\nx-injected: 1".into());
+        assert!(validate(&rewrite).is_err());
     }
 
     #[test]
