@@ -6,7 +6,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use tokio::process::Command;
 
 use super::{Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
-use crate::network::spec::HostName;
 
 pub struct DockerBackend;
 
@@ -87,7 +86,7 @@ impl VmBackend for DockerBackend {
         image: &str,
         _resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         if let Some(auth) = registry_auth {
             Self::pull_with_auth(image, auth).await?;
@@ -108,7 +107,7 @@ impl VmBackend for DockerBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         // Restore from a tar.gz snapshot written by snapshot() or suspend().
         let snap = snap_dir.join("container.tar.gz");
@@ -278,7 +277,7 @@ impl VmBackend for DockerBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }

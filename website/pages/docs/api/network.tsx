@@ -6,6 +6,7 @@ import { CodeBlock } from "@/components/docs/CodeBlock";
 import { highlightBlocks } from "@/lib/docs/highlight";
 
 const toc: TocItem[] = [
+  { id: "rules", text: "Rules" },
   { id: "egress", text: "Outbound" },
   { id: "inbound", text: "Inbound" },
   { id: "schedule", text: "Schedule" },
@@ -17,22 +18,18 @@ const BLOCKS = [
   {
     lang: "json",
     code: `{
-  "egress": {
-    "default": "deny",
-    "rules": [
-      {
-        "action": "allow",
-        "hosts": [{ "name": "api.example.com" }],
-        "http": {
-          "paths": [{ "path": "/v1", "below": true }],
-          "set_headers": { "authorization": "Bearer sk-..." }
-        }
-      },
-      { "action": "allow", "hosts": [{ "name": "example.org", "subdomains": true }] },
-      { "action": "allow", "cidrs": ["10.1.0.0/16"], "ports": [[5432, 5432]] }
-    ]
+  "rules": {
+    "gateway": {
+      "type": "outbound", "priority": 300,
+      "match": { "hosts": ["api.example.com"], "paths": ["/v1/*"] },
+      "action": { "rewrite": { "headers": { "authorization": "Bearer \${secret:API_KEY}" } } }
+    },
+    "packages": { "type": "outbound", "priority": 200, "match": { "hosts": ["*.example.org"] }, "action": "allow" },
+    "db": { "type": "outbound", "priority": 100, "match": { "ips": ["10.1.0.0/16"], "ports": [5432] }, "action": "allow" },
+    "preview": { "type": "inbound", "priority": 100, "match": { "ports": [8080] }, "action": "allow" },
+    "no-idle": { "type": "inbound", "priority": 200, "match": { "vm_state": "idle" }, "action": "deny" }
   },
-  "inbound": { "rules": [{ "action": "deny", "vm_state": "idle" }] },
+  "secrets": { "API_KEY": "sk-..." },
   "schedule": [{ "id": "nightly", "action": "suspend", "after_last_running_start": 3600 }]
 }`,
   },
@@ -63,10 +60,37 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           A VM&apos;s network rules, applied outside the guest with nothing
           installed in it. A write replaces them whole and decides every new
           connection and request of the running VM at once; a connection it
-          already allowed stays open. Each list matches any of its items, the fields a
-          rule names must all match, and a field left out matches anything.
-          The first rule that matches decides.
+          already allowed stays open.
         </p>
+
+        <h2 id="rules">Rules</h2>
+        <p>
+          <code>rules</code> and <code>secrets</code> are a network
+          policy, in the control plane API&apos;s own shape (its{" "}
+          <code>PolicyRule</code>), keyed by rule id. Rules are evaluated
+          highest <code>priority</code> first and the first that matches
+          decides; the fields a <code>match</code> names must all match, and
+          a list matches any of its items. A header value may name{" "}
+          <code>{"${secret:NAME}"}</code>. A rule using a field BLAST does not
+          enforce (<code>gate</code>, <code>query_params</code>,{" "}
+          <code>body_contains</code>, rewrites other than of headers, token{" "}
+          <code>auth</code>, <code>expires_at</code> and the like) is refused
+          with 422 naming the field, never kept unenforced.
+        </p>
+        <Fields>
+          <Field name="reading" type="{ exact, any_depth_wildcards }">
+            How hosts and paths match; both default to <code>true</code>.
+            With <code>exact</code>, a host or path takes in only itself;
+            without it, also every name or path below it.{" "}
+            <code>*.x</code> takes in every name under <code>x</code> with{" "}
+            <code>any_depth_wildcards</code>, the names one label under it
+            without; <code>/x/*</code> every path below <code>/x/</code>.
+          </Field>
+          <Field name="resolvable" type="[String]">
+            When set, the only names the guest may look up: a name, or{" "}
+            <code>*.</code> and every name below one.
+          </Field>
+        </Fields>
 
         <h2 id="egress">Outbound</h2>
         <p>
@@ -74,45 +98,23 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           <code>[backend]</code>, every outbound TCP connection of a SmolVM
           machine is put to BLAST before it is dialed (SmolVM&apos;s mediated
           egress); without it, outbound rules are refused. A VM without
-          rules has its connections dialed directly. Link-local (cloud
+          rules has its connections dialed directly. Once an outbound rule
+          allows, whatever no rule matches is refused. Link-local (cloud
           metadata), loopback, unspecified and multicast destinations are
-          always refused, and outbound UDP other than DNS is not carried. DNS
-          lookups themselves are not restricted by the rules.
+          always refused, and outbound UDP other than DNS is not carried.
         </p>
-        <Fields>
-          <Field name="default" type="allow | deny">
-            What a connection or request no rule matches gets.
-          </Field>
-          <Field name="rules[].action" type="allow | deny" required />
-          <Field name="rules[].hosts" type="[{ name, subdomains, depth }]">
-            Matched by the TLS server name or the HTTP <code>Host</code>,
-            and by the addresses a name resolves to otherwise.{" "}
-            <code>subdomains</code> takes in every name below{" "}
-            <code>name</code> and not <code>name</code> itself, or with{" "}
-            <code>depth</code> only those at most that many labels below. A deny also
-            refuses every connection to its hosts&apos; addresses.
-          </Field>
-          <Field name="rules[].cidrs" type="[String]">
-            Destination addresses or CIDRs.
-          </Field>
-          <Field name="rules[].ports" type="[[start, end]]">
-            Inclusive destination port ranges.
-          </Field>
-          <Field name="rules[].http" type="Object">
-            Makes the rule one about each HTTP request: <code>methods</code>,{" "}
-            <code>paths</code> (<code>{"{ path, below }"}</code>, where{" "}
-            <code>below</code> takes in the path and everything under it) and{" "}
-            <code>headers</code> (name to the values any one of which it must
-            have) match a request; an allow forwards it with{" "}
-            <code>set_headers</code> set and <code>remove_headers</code>{" "}
-            removed. Connections on ports 80 and 443 such a rule can match
-            are terminated with a certificate the VM&apos;s own CA signs,
-            which BLAST adds to the guest&apos;s system trust bundle; the
-            requests they allow go on to the address the guest dialed, over
-            TLS verified for the name it asked for. On other ports such a rule
-            refuses the connection. A refused request is answered 403.
-          </Field>
-        </Fields>
+        <p>
+          A host is matched by the TLS server name or the HTTP{" "}
+          <code>Host</code>, and by the addresses it resolves to otherwise;
+          a deny also refuses every connection to its hosts&apos; addresses.
+          A rule on <code>methods</code>, <code>paths</code> or{" "}
+          <code>headers</code>, or one that rewrites headers, decides each
+          request on ports 80 and 443: those connections are terminated with
+          a certificate the VM&apos;s own CA signs, which BLAST adds to the
+          guest&apos;s system trust bundle, and the requests they allow go on
+          to the address the guest dialed, over TLS verified for the name it
+          asked for. A refused request is answered 403.
+        </p>
 
         <h2 id="inbound">Inbound</h2>
         <p>
@@ -120,17 +122,24 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
           <a href="/docs/orchestration" className="link">
             Orchestration
           </a>
-          ), decided before the VM is started for them. A rule matches on{" "}
-          <code>ports</code>, the caller&apos;s address (<code>cidrs</code>)
-          and <code>vm_state</code> (<code>idle</code> or{" "}
-          <code>running</code> when the request arrives, as the VM&apos;s{" "}
-          <code>state</code> reads). With{" "}
-          <code>restricted</code>, a request no rule allows is refused. A
-          request a deny on <code>vm_state</code> refuses is answered 409{" "}
+          ), decided before the VM is started for them. A request to a VM
+          without rules that has no <code>blast-caller</code> header is let
+          through. Otherwise a request is from the VM&apos;s owner, another
+          caller or an anonymous one, as the control plane says in the{" "}
+          <code>blast-caller</code> header; one without it is anonymous. With no inbound <code>allow</code>, only the owner
+          reaches a port; otherwise only the ports an <code>allow</code>{" "}
+          names, open to anyone unless its <code>auth</code> is{" "}
+          <code>"arker"</code>. Rules then match on <code>ports</code>, the
+          caller&apos;s address (<code>ips</code>), <code>headers</code> and{" "}
+          <code>vm_state</code> (<code>idle</code> or <code>running</code>{" "}
+          when the request arrives). A request a deny on{" "}
+          <code>vm_state</code> refuses is answered 409{" "}
           <code>{'{"code":"invalid_state","requirement":"running"}'}</code>,
-          any other refusal 403 <code>{'{"code":"forbidden"}'}</code>, both
-          with the header <code>blast-refusal: 1</code>, which no answer from
-          the guest carries.
+          an anonymous caller kept from an owner&apos;s port 401, another
+          caller 404, and any other refusal 403{" "}
+          <code>{'{"code":"forbidden"}'}</code>, each with the header{" "}
+          <code>blast-refusal: 1</code>, which no answer from the guest
+          carries.
         </p>
 
         <h2 id="schedule">Schedule</h2>
@@ -144,12 +153,16 @@ export default function ApiNetworkPage({ highlighted }: { highlighted: string[] 
 
         <h2 id="writes">Writes and forks</h2>
         <p>
-          A read returns the rules with their <code>revision</code>; a write
+          A read returns the rules with their <code>revision</code>, and the
+          secrets and header values as stored, which the policy routes below
+          mask as <code>***</code>; a write
           with <code>If-Match: &lt;revision&gt;</code> is refused with 412{" "}
-          <code>precondition_failed</code> if another write came in between.{" "}
-          <code>document</code> is kept and returned as written. A fork takes
-          its rules from <code>network</code> in the fork request, or else
-          from its source, whose CA its guest already trusts.
+          <code>precondition_failed</code> if another write came in between.
+          A fork takes its rules from <code>network</code> in the fork
+          request, or else from its source, whose CA its guest already
+          trusts. The control plane API&apos;s own policy routes (<code>policies</code>{" "}
+          on a fork or <code>PATCH /v1/vms/{"{id}"}</code>, and{" "}
+          <code>/v1/vms/{"{id}"}/policies</code>) change the same rules.
         </p>
 
         <h2 id="example">Example</h2>

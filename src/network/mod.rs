@@ -11,6 +11,7 @@
 pub mod ca;
 pub mod decider;
 pub mod intercept;
+pub mod policy;
 pub mod schedule;
 pub mod spec;
 
@@ -51,6 +52,32 @@ impl VmNetwork {
             ..self.clone()
         }
     }
+
+    /// One kept by this worker or by 0.1.5. 0.1.5 kept its rules in a format
+    /// this worker does not read, so such a VM is refused every outbound
+    /// connection, and only its owner reaches its ports, until its network
+    /// is written again; its schedule is kept.
+    fn read(bytes: &[u8], vm_id: &str) -> serde_json::Result<Self> {
+        let mut kept: serde_json::Value = serde_json::from_slice(bytes)?;
+        if let Some(network) = kept.get_mut("network") {
+            let old = ["egress", "inbound", "document"]
+                .iter()
+                .any(|field| network.get(field).is_some());
+            if old {
+                tracing::warn!(
+                    vm_id,
+                    "the VM's network is in 0.1.5's format: it is refused every outbound \
+                     connection until its network is written again"
+                );
+                *network = serde_json::json!({
+                    "rules": {"refuse-all": {"type": "outbound", "priority": 1, "action": "deny"}},
+                    "schedule": network.get("schedule").cloned().unwrap_or_default(),
+                    "revision": network.get("revision").cloned().unwrap_or_else(|| 0.into()),
+                });
+            }
+        }
+        serde_json::from_value(kept)
+    }
 }
 
 /// Every VM's network, kept one file per VM under the data directory: the
@@ -77,7 +104,7 @@ impl Networks {
             else {
                 continue;
             };
-            let network: VmNetwork = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let network = VmNetwork::read(&std::fs::read(&path)?, vm_id)?;
             networks.insert(vm_id.to_owned(), network);
         }
         Ok(Self {
@@ -226,8 +253,7 @@ impl Networks {
     pub async fn restore_portable(&self, snap_dir: &Path, vm_id: &str) -> std::io::Result<()> {
         match std::fs::read(snap_dir.join(PORTABLE_FILE)) {
             Ok(bytes) => {
-                let network: VmNetwork =
-                    serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+                let network = VmNetwork::read(&bytes, vm_id).map_err(std::io::Error::other)?;
                 self.adopt(vm_id, network).await
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(vm_id).await,
@@ -268,5 +294,44 @@ impl Networks {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A VM's network as 0.1.5 kept it, written by 0.1.5's own code.
+    const V015_RECORD: &str = r#"{"network":{"egress":{"default":"deny","rules":[{"action":"allow","hosts":[{"name":"example.com","subdomains":false}]}]},"inbound":{"rules":[{"action":"allow","ports":[8080]}],"restricted":true},"schedule":[],"document":null,"revision":1},"ca":null,"ca_trusted":false,"fired":{}}"#;
+
+    #[tokio::test]
+    async fn a_network_kept_by_0_1_5_refuses_everything_until_written_again() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("network")).unwrap();
+        std::fs::write(data.path().join("network/vm-old.json"), V015_RECORD).unwrap();
+        let snap = tempfile::tempdir().unwrap();
+        std::fs::write(snap.path().join(PORTABLE_FILE), V015_RECORD).unwrap();
+
+        let networks = Networks::durable(data.path()).unwrap();
+        let held = networks.rules("vm-old").await;
+        assert!(!held.allows_every_connection());
+        assert!(held
+            .rules
+            .values()
+            .all(|rule| rule.outbound() && !rule.allows()));
+        assert_eq!(held.revision, 1);
+
+        networks
+            .restore_portable(snap.path(), "vm-restored")
+            .await
+            .unwrap();
+        assert_eq!(networks.rules("vm-restored").await, held);
+
+        networks
+            .put("vm-old", VmNetwork::default(), Some(1))
+            .await
+            .unwrap();
+        let reread = Networks::durable(data.path()).unwrap();
+        assert!(reread.rules("vm-old").await.allows_every_connection());
     }
 }

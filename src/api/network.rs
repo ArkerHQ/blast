@@ -17,8 +17,13 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 
 use crate::{
     backend::{Ended, Exec, Stdout},
-    network::{self, spec, Conflict, Network, VmNetwork},
+    network::{
+        self,
+        policy::{Change, Refusal},
+        spec, Conflict, Network, VmNetwork,
+    },
 };
+use policy_match::MatchReading;
 
 pub async fn get_network(
     State(s): State<AppState>,
@@ -45,18 +50,116 @@ pub async fn put_network(
                 .ok_or_else(|| ApiError::bad_request("If-Match must be a revision"))
         })
         .transpose()?;
-    let _mutation = begin_mutation(&s).await?;
-    let _vm = lock_vm(&s, &vm_id).await;
+    let written = write_network(&s, &vm_id, expected, |_| Ok(network)).await?;
+    Ok(Json(written.network))
+}
+
+/// `GET /vms/{vm_id}/policies`: the VM's policy as the API's deprecated
+/// `PolicyDoc`.
+pub async fn get_policies(
+    State(s): State<AppState>,
+    Path(vm_id): Path<String>,
+) -> ApiResult<serde_json::Value> {
     find_vm(&s, &vm_id).await?;
-    check(&s, &network)?;
-    let held = s.networks.get(&vm_id).await.unwrap_or_default();
+    Ok(Json(s.networks.rules(&vm_id).await.policy_doc()))
+}
+
+/// `PUT /vms/{vm_id}/policies`: replaces the VM's policy with the API's
+/// deprecated `PolicyWriteRequest`.
+pub async fn put_policies(
+    State(s): State<AppState>,
+    Path(vm_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<serde_json::Value> {
+    let change = Change::parse_replacement(&body).map_err(policy_refusal)?;
+    let written = change_policy(&s, &vm_id, &change, match_reading(&headers)?).await?;
+    Ok(Json(written.network.policy_doc()))
+}
+
+/// How the control plane says a VM's hosts and paths match, sent as JSON
+/// with each policy write and fork.
+pub const READING_HEADER: &str = "blast-match-reading";
+
+pub fn match_reading(headers: &HeaderMap) -> Result<Option<MatchReading>, ApiError> {
+    headers
+        .get(READING_HEADER)
+        .map(|value| {
+            serde_json::from_slice(value.as_bytes())
+                .map_err(|_| ApiError::bad_request(format!("{READING_HEADER} is not a reading")))
+        })
+        .transpose()
+}
+
+/// Writes `change` over the VM's policy and applies the result at once.
+pub async fn change_policy(
+    s: &AppState,
+    vm_id: &str,
+    change: &Change,
+    reading: Option<MatchReading>,
+) -> Result<VmNetwork, ApiError> {
+    write_network(s, vm_id, None, |held| {
+        let mut network = change.apply(&held.network);
+        network.reading = reading.unwrap_or(network.reading);
+        Ok(network)
+    })
+    .await
+}
+
+/// The network a fork asks for through the API: its source's, with the
+/// policy change and reading it names. `None` when there is no change and
+/// no network to read anew, so the fork keeps its source's as it is.
+pub async fn fork_policy_network(
+    s: &AppState,
+    source_vm_id: Option<&str>,
+    change: Option<Change>,
+    reading: Option<MatchReading>,
+) -> Option<Network> {
+    let held = match source_vm_id {
+        Some(source) => s.networks.get(source).await.map(|held| held.network),
+        None => None,
+    };
+    if change.is_none() && (held.is_none() || reading.is_none()) {
+        return None;
+    }
+    let held = held.unwrap_or_default();
+    let mut network = change.map_or_else(|| held.clone(), |change| change.apply(&held));
+    network.reading = reading.unwrap_or(network.reading);
+    Some(network)
+}
+
+pub fn policy_refusal(refusal: Refusal) -> ApiError {
+    match refusal {
+        Refusal::Invalid(message) => ApiError::bad_request(message),
+        Refusal::Unsupported(field) => ApiError::unsupported(
+            Some("network_policy"),
+            format!("Network policy rules that use `{field}` are not available for VMs on BLAST workers"),
+        ),
+    }
+}
+
+/// Replaces a VM's network with what `make` makes of the one it holds, and
+/// applies it to the running VM at once. `expected` is the revision the
+/// write is for, when it names one.
+async fn write_network(
+    s: &AppState,
+    vm_id: &str,
+    expected: Option<u64>,
+    make: impl FnOnce(&VmNetwork) -> Result<Network, ApiError>,
+) -> Result<VmNetwork, ApiError> {
+    let _mutation = begin_mutation(s).await?;
+    let _vm = lock_vm(s, vm_id).await;
+    find_vm(s, vm_id).await?;
+    let held = s.networks.get(vm_id).await.unwrap_or_default();
+    let network = make(&held)?;
+    check(s, &network)?;
     // The names a running guest resolves change before the rules are kept,
     // so a machine that cannot take them refuses the write; a stopped one
     // takes them when it starts.
-    let before = held.network.egress.resolvable.clone();
-    let after = network.egress.resolvable.clone();
+    let before = held.network.resolvable.clone();
+    let after = network.resolvable.clone();
     let prepared = with_rules(held, network)?;
-    let running = s.store.get(&vm_id).await.and_then(|vm| vm.handle);
+    let running = s.store.get(vm_id).await.and_then(|vm| vm.handle);
     if let Some(handle) = running.as_ref().filter(|_| before != after) {
         s.backend
             .restrict_dns(handle, after.as_deref())
@@ -68,7 +171,7 @@ pub async fn put_network(
                 )
             })?;
     }
-    let written = match s.networks.put(&vm_id, prepared, expected).await {
+    let written = match s.networks.put(vm_id, prepared, expected).await {
         Ok(written) => written,
         Err(refused) => {
             if let Some(handle) = running.as_ref().filter(|_| before != after) {
@@ -84,9 +187,9 @@ pub async fn put_network(
         }
     };
     if untrusted_ca(&written).is_some() {
-        tokio::spawn(trust_in_background(s.clone(), vm_id));
+        tokio::spawn(trust_in_background(s.clone(), vm_id.to_owned()));
     }
-    Ok(Json(written.network))
+    Ok(written)
 }
 
 /// Makes the guest trust the VM's CA once its rules read requests. A write
@@ -184,8 +287,8 @@ async fn note_trusted(s: &AppState, vm_id: &str, ca: &network::ca::CaPem) -> Res
 /// What a write or a fork is refused for: rules that cannot be applied as
 /// written, or outbound rules on a backend that cannot apply them.
 fn check(s: &AppState, network: &Network) -> Result<(), ApiError> {
-    spec::validate(network).map_err(ApiError::bad_request)?;
-    if !network.egress.allows_everything() && s.egress.is_none() {
+    spec::validate(network).map_err(policy_refusal)?;
+    if !network.allows_every_connection() && s.egress.is_none() {
         return Err(ApiError::unsupported(
             Some("network_policy"),
             "outbound rules need the smolvm backend with mediated_egress",
@@ -197,7 +300,7 @@ fn check(s: &AppState, network: &Network) -> Result<(), ApiError> {
 /// `held` with `network` for its rules, and a CA when they read requests.
 fn with_rules(held: VmNetwork, network: Network) -> Result<VmNetwork, ApiError> {
     let mut prepared = VmNetwork { network, ..held };
-    if prepared.network.egress.intercepts() && prepared.ca.is_none() {
+    if prepared.network.intercepts() && prepared.ca.is_none() {
         prepared.ca = Some(network::ca::generate()?);
         prepared.ca_trusted = false;
     }
@@ -209,7 +312,7 @@ fn untrusted_ca(network: &VmNetwork) -> Option<&network::ca::CaPem> {
     network
         .ca
         .as_ref()
-        .filter(|_| network.network.egress.intercepts() && !network.ca_trusted)
+        .filter(|_| network.network.intercepts() && !network.ca_trusted)
 }
 
 async fn run_trust(
@@ -256,6 +359,14 @@ pub fn inbound_refusal(verdict: spec::InboundVerdict) -> Option<axum::response::
         spec::InboundVerdict::Refused => (
             StatusCode::FORBIDDEN,
             serde_json::json!({ "code": "forbidden" }),
+        ),
+        spec::InboundVerdict::Unauthenticated => (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "code": "unauthorized" }),
+        ),
+        spec::InboundVerdict::Hidden => (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "code": "not_found", "resource": "vm" }),
         ),
     };
     let mut response = (status, Json(body)).into_response();

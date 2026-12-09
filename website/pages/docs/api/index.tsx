@@ -236,9 +236,10 @@ export default function ApiOverviewPage({ highlighted }: { highlighted: string[]
         <p>
           What the API defines and BLAST does not do is refused with 422{" "}
           <code>unsupported_operation</code> and the feature&apos;s name in{" "}
-          <code>details.feature</code>: the control plane&apos;s network policy
-          document (BLAST takes <a href="/docs/api/network" className="link">network rules</a>), VM metrics, shared
-          filesystems, terminal tickets, updating or resizing a VM, signals,
+          <code>details.feature</code>: network policy rules that use what
+          BLAST does not enforce (see <a href="/docs/api/network" className="link">network rules</a>), VM metrics, shared
+          filesystems, terminal tickets, updating a VM other than its
+          policy, resizing one, signals,
           durable VMs, filesystem-only forks, presigned and manifest sync, and
           forking a VM while its runs are in flight or a terminal&apos;s shell
           runs in it.

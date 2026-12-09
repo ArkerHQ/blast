@@ -8,7 +8,6 @@ use serde_json::json;
 use tokio::process::Command;
 
 use super::{Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
-use crate::network::spec::HostName;
 
 /// Metadata persisted into `snap_dir` so `fork_snapshot`/`resume` can find their
 /// way back to the hypeman-side object a snapshot lives on. Hypeman's
@@ -214,7 +213,7 @@ impl VmBackend for HypemanBackend {
         image: &str,
         resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         if let Some(auth) = registry_auth {
             self.pull_image_with_auth(image, auth).await?;
@@ -251,7 +250,7 @@ impl VmBackend for HypemanBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         // hypeman has no per-request resource override on fork: the new
         // instance inherits whatever the source was sized as.
@@ -357,7 +356,7 @@ impl VmBackend for HypemanBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         // hypeman has no per-request resource override on restore either: it
         // restores the standby instance back to exactly what it was.

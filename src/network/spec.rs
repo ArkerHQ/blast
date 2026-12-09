@@ -1,11 +1,10 @@
-//! A VM's network rules, as its owner writes them, and what they decide.
-//!
-//! The rules are plain data: whoever writes them has resolved every reading
-//! (what a host or a path takes in) into the fields here, and BLAST only
-//! applies them. `egress` decides the VM's outbound connections and, for a
-//! rule with `http`, each request on them; `inbound` decides the requests
-//! to its ports; `schedule` acts on the VM itself at set times. `document`
-//! is kept and returned as written, for the writer's own use.
+//! A VM's network, and what it decides. `rules` and `secrets` are its network
+//! policy as the control plane's API writes one ([`super::policy`]): outbound rules
+//! decide the VM's connections and, for a rule on requests, each request on
+//! them; inbound rules decide the requests to its ports. `reading` is how
+//! their hosts and paths match. `schedule` acts on the VM itself at set
+//! times, and `resolvable`, when set, lists the only names its guest may look
+//! up.
 
 use std::{
     collections::BTreeMap,
@@ -13,130 +12,69 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use policy_match::{HostPattern, MatchReading};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+use super::policy::{self, expand, invalid, PolicyMatchVmState, PolicyRule, Refusal};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    /// Keyed by rule id.
     #[serde(default)]
-    pub egress: Egress,
+    pub rules: BTreeMap<String, PolicyRule>,
+    /// Filled into the rules' `${secret:NAME}`.
     #[serde(default)]
-    pub inbound: Inbound,
+    pub secrets: BTreeMap<String, String>,
+    #[serde(default = "exact")]
+    pub reading: MatchReading,
     #[serde(default)]
     pub schedule: Vec<ScheduleRule>,
-    #[serde(default)]
-    pub document: serde_json::Value,
+    /// Host names, or `*.` names for every name below one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolvable: Option<Vec<String>>,
     /// Assigned by this worker on every write; ignored when written.
     #[serde(default)]
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    #[default]
-    Allow,
-    Deny,
+const fn exact() -> MatchReading {
+    MatchReading::EXACT
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Egress {
-    #[serde(default)]
-    pub default: Action,
-    #[serde(default)]
-    pub rules: Vec<EgressRule>,
-    /// The names the guest may resolve, when not every name: a lookup of any
-    /// other is refused, to whichever resolver the guest sends it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolvable: Option<Vec<HostName>>,
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            rules: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            reading: exact(),
+            schedule: Vec::new(),
+            resolvable: None,
+            revision: 0,
+        }
+    }
 }
 
-/// Absent fields match anything; a list matches any of its items, and the
-/// fields present must all match.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EgressRule {
-    pub action: Action,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosts: Option<Vec<HostName>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cidrs: Option<Vec<String>>,
-    /// Inclusive `[start, end]` ranges.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<Vec<[u16; 2]>>,
-    /// Makes this a rule about each HTTP request, not the connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http: Option<HttpRule>,
+/// Who sent an inbound request, as the control plane says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// Someone who may act for the VM.
+    Owner,
+    /// Someone known not to act for the VM.
+    Foreign,
+    Anonymous,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostName {
-    pub name: String,
-    /// Every name below `name`, at any depth, and not `name` itself.
-    #[serde(default)]
-    pub subdomains: bool,
-    /// With `subdomains`, only the names at most this many labels below.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depth: Option<usize>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HttpRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub methods: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paths: Option<Vec<PathMatch>>,
-    /// Header name to the values any one of which it must have.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, Vec<String>>,
-    /// Set on the request an `allow` forwards, replacing what the guest sent.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub set_headers: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remove_headers: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PathMatch {
-    pub path: String,
-    /// The path itself and every path under it.
-    #[serde(default)]
-    pub below: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Inbound {
-    #[serde(default)]
-    pub rules: Vec<InboundRule>,
-    /// A request no rule matches is refused rather than let through.
-    #[serde(default)]
-    pub restricted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InboundRule {
-    pub action: Action,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<Vec<u16>>,
-    /// The caller's address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cidrs: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vm_state: Option<VmStateMatch>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VmStateMatch {
-    /// The API's `state` is `idle`: nothing uses the VM.
-    Idle,
-    Running,
+impl Caller {
+    /// The value of the control plane's `blast-caller` header.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "owner" => Some(Self::Owner),
+            "foreign" => Some(Self::Foreign),
+            "anonymous" => Some(Self::Anonymous),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,114 +147,27 @@ pub fn unmapped(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether `name` is a host name as a resolver's allow list reads one
-/// (RFC 1123): labels of letters, digits and inner hyphens, never an address.
-fn is_dns_hostname(name: &str) -> bool {
-    name.len() <= 253
-        && !name
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| last.bytes().all(|byte| byte.is_ascii_digit()))
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
-fn check_resolvable(egress: &Egress) -> Result<(), String> {
-    egress
-        .resolvable
-        .iter()
-        .flatten()
-        .find(|host| !is_dns_hostname(&host.name))
-        .map_or(Ok(()), |host| {
-            Err(format!(
-                "egress.resolvable: `{}` is not a host name",
-                host.name
-            ))
-        })
-}
-
-/// What a write is refused for: rules that cannot be applied as written.
-pub fn validate(network: &Network) -> Result<(), String> {
-    check_resolvable(&network.egress)?;
-    for (index, rule) in network.egress.rules.iter().enumerate() {
-        let at = |field: &str| format!("egress.rules[{index}].{field}");
-        check_cidrs(rule.cidrs.as_deref(), &at("cidrs"))?;
-        if let Some(range) = rule
-            .ports
-            .iter()
-            .flatten()
-            .find(|[start, end]| *start == 0 || start > end)
-        {
-            return Err(format!("{}: {range:?} is not a port range", at("ports")));
-        }
-        if let Some(host) = rule
-            .hosts
-            .iter()
-            .flatten()
-            .find(|host| canonical_name(&host.name).is_none())
-        {
-            return Err(format!(
-                "{}: `{}` is not a host name",
-                at("hosts"),
-                host.name
-            ));
-        }
-        if let Some(http) = &rule.http {
-            if rule.action == Action::Deny
-                && (!http.set_headers.is_empty() || !http.remove_headers.is_empty())
-            {
-                return Err(format!("{}: only an allow forwards a request", at("http")));
-            }
-            let names = http
-                .headers
-                .keys()
-                .chain(http.set_headers.keys())
-                .chain(&http.remove_headers);
-            if let Some(name) = names
-                .into_iter()
-                .find(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err())
-            {
-                return Err(format!("{}: `{name}` is not a header name", at("http")));
-            }
-            if let Some((name, _)) = http
-                .set_headers
-                .iter()
-                .find(|(_, value)| hyper::header::HeaderValue::from_str(value).is_err())
-            {
-                return Err(format!(
-                    "{}: the value set for `{name}` is not a header value",
-                    at("http.set_headers")
-                ));
-            }
-            if let Some(path) = http
-                .paths
-                .iter()
-                .flatten()
-                .find(|path| !path.path.starts_with('/'))
-            {
-                return Err(format!(
-                    "{}: `{}` is not a path",
-                    at("http.paths"),
-                    path.path
-                ));
-            }
-        }
+/// What a write is refused for: rules that cannot be applied as written, or
+/// that use what BLAST does not enforce.
+pub fn validate(network: &Network) -> Result<(), Refusal> {
+    for (id, rule) in &network.rules {
+        policy::check_rule(id, rule)?;
     }
-    for (index, rule) in network.inbound.rules.iter().enumerate() {
-        check_cidrs(
-            rule.cidrs.as_deref(),
-            &format!("inbound.rules[{index}].cidrs"),
-        )?;
-        if rule.ports.iter().flatten().any(|port| *port == 0) {
-            return Err(format!("inbound.rules[{index}].ports: 0 is not a port"));
-        }
+    policy::check_ranks(&network.rules)?;
+    if let Some(name) = network
+        .secrets
+        .iter()
+        .find(|(_, value)| *value == "***")
+        .map(|(name, _)| name)
+    {
+        return Err(invalid(format!(
+            "secret `{name}`: `***` is not a value; send the secret itself"
+        )));
+    }
+    if let Some(name) =
+        (network.resolvable.iter().flatten()).find(|name| policy_match::written(name).is_none())
+    {
+        return Err(invalid(format!("resolvable: `{name}` is not a host name")));
     }
     for (index, rule) in network.schedule.iter().enumerate() {
         let clocks = [
@@ -325,62 +176,20 @@ pub fn validate(network: &Network) -> Result<(), String> {
             rule.after_last_running_start.is_some(),
         ];
         if clocks.iter().filter(|set| **set).count() != 1 {
-            return Err(format!(
+            return Err(invalid(format!(
                 "schedule[{index}]: name exactly one of `at`, `after_created` and \
                  `after_last_running_start`"
-            ));
+            )));
         }
         if let Some(at) = &rule.at {
-            humantime::parse_rfc3339_weak(at)
-                .map_err(|_| format!("schedule[{index}].at: `{at}` is not an RFC 3339 time"))?;
+            humantime::parse_rfc3339_weak(at).map_err(|_| {
+                invalid(format!(
+                    "schedule[{index}].at: `{at}` is not an RFC 3339 time"
+                ))
+            })?;
         }
     }
     Ok(())
-}
-
-fn check_cidrs(cidrs: Option<&[String]>, at: &str) -> Result<(), String> {
-    cidrs
-        .into_iter()
-        .flatten()
-        .find(|cidr| Cidr::parse(cidr).is_none())
-        .map_or(Ok(()), |cidr| {
-            Err(format!("{at}: `{cidr}` is not an address or CIDR"))
-        })
-}
-
-/// A host name as matched: lower case, without a trailing dot.
-pub fn canonical_name(name: &str) -> Option<String> {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let valid = !name.is_empty()
-        && name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
-    valid.then_some(name)
-}
-
-impl HostName {
-    /// Whether `name` (canonical) is this host or, with `subdomains`, below it.
-    pub fn matches(&self, name: &str) -> bool {
-        let own = canonical_name(&self.name).unwrap_or_default();
-        if self.subdomains {
-            let Some(below) = name
-                .strip_suffix(own.as_str())
-                .and_then(|rest| rest.strip_suffix('.'))
-                .filter(|below| !below.is_empty())
-            else {
-                return false;
-            };
-            self.depth
-                .map_or(true, |depth| below.split('.').count() <= depth)
-        } else {
-            name == own
-        }
-    }
 }
 
 /// What is known of a connection when it is decided.
@@ -389,246 +198,29 @@ pub struct Connection<'a> {
     pub port: u16,
     /// The name it is for, read from its TLS hello or HTTP request.
     pub name: Option<&'a str>,
-    /// The addresses each exact host the rules name resolves to.
+    /// The addresses each host a rule names resolves to.
     pub resolved: &'a (dyn Fn(&str) -> Vec<IpAddr> + Sync),
 }
 
 /// One HTTP request on an intercepted connection.
 pub struct Request<'a> {
     pub method: &'a str,
-    /// Its [`canonical_path`], without the query.
+    /// Its [`policy_match::canonical_path`], without the query.
     pub path: &'a str,
     pub headers: &'a hyper::HeaderMap,
-}
-
-/// `path_and_query` as every server reads its path: `.`, `..` and empty
-/// segments resolved and dropped, each other segment as sent, the query
-/// untouched, a trailing `/` kept. `None` when servers disagree on what it
-/// names: a `\` or `;`, a segment that does not decode to UTF-8 or decodes to
-/// a control character, one still holding a percent-escape once decoded
-/// (`%2561`), or an encoded `/` that hides a `.`, `..` or empty segment.
-pub fn canonical_path(path_and_query: &str) -> Option<String> {
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (path_and_query, None),
-    };
-    if path == "*" {
-        return Some(path_and_query.to_owned());
-    }
-    if !path.starts_with('/') || path.contains(['\\', ';']) {
-        return None;
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut trailing_slash = false;
-    for raw in path.split('/').skip(1) {
-        let decoded = urlencoding::decode(raw).ok()?;
-        if decoded
-            .chars()
-            .any(|c| c.is_control() || c == '\\' || c == ';')
-            || holds_percent_escape(&decoded)
-        {
-            return None;
-        }
-        trailing_slash = true;
-        match decoded.as_ref() {
-            "" | "." => {}
-            ".." => {
-                kept.pop();
-            }
-            _ if decoded
-                .split('/')
-                .any(|part| matches!(part, "" | "." | "..")) =>
-            {
-                return None
-            }
-            _ => {
-                kept.push(raw);
-                trailing_slash = false;
-            }
-        }
-    }
-    let mut canonical = format!("/{}", kept.join("/"));
-    if trailing_slash && !kept.is_empty() {
-        canonical.push('/');
-    }
-    if let Some(query) = query {
-        canonical.push('?');
-        canonical.push_str(query);
-    }
-    Some(canonical)
-}
-
-fn holds_percent_escape(s: &str) -> bool {
-    s.as_bytes()
-        .windows(3)
-        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
-}
-
-impl PathMatch {
-    fn takes_in(&self, path: &str, decoded: bool) -> bool {
-        let read = |path: &str| {
-            if decoded {
-                urlencoding::decode(path)
-                    .map_or_else(|_| path.to_owned(), std::borrow::Cow::into_owned)
-            } else {
-                path.to_owned()
-            }
-        };
-        let (own, path) = (read(&self.path), read(path));
-        let base = own.trim_end_matches('/');
-        path == own
-            || (self.below
-                && path.len() > base.len()
-                && path.starts_with(base)
-                && path.as_bytes()[base.len()] == b'/')
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionVerdict {
     Allow,
     Deny,
-    /// A request-layer rule may apply: terminate the connection and decide
+    /// A rule on requests may apply: terminate the connection and decide
     /// each request.
     Intercept,
 }
 
 /// Ports whose traffic can be read: plaintext HTTP and TLS.
 pub const INTERCEPTED_PORTS: [u16; 2] = [80, 443];
-
-impl EgressRule {
-    /// Whether the connection is in this rule's scope: its hosts, addresses
-    /// and ports. A host is matched by name where the connection names one,
-    /// by address otherwise; a deny also takes in every connection to its
-    /// hosts' addresses, whatever name it carries.
-    fn in_scope(&self, connection: &Connection<'_>) -> bool {
-        let ports = self.ports.as_ref().map_or(true, |ranges| {
-            ranges
-                .iter()
-                .any(|[start, end]| (*start..=*end).contains(&connection.port))
-        });
-        let cidrs = self.cidrs.as_ref().map_or(true, |cidrs| {
-            cidrs
-                .iter()
-                .filter_map(|cidr| Cidr::parse(cidr))
-                .any(|cidr| cidr.contains(connection.ip))
-        });
-        let hosts = self.hosts.as_ref().map_or(true, |hosts| {
-            let by_address = || {
-                hosts.iter().filter(|host| !host.subdomains).any(|host| {
-                    (connection.resolved)(&host.name)
-                        .iter()
-                        .any(|ip| unmapped(*ip) == unmapped(connection.ip))
-                })
-            };
-            connection.name.map_or_else(by_address, |name| {
-                hosts.iter().any(|host| host.matches(name))
-                    || (self.action == Action::Deny && by_address())
-            })
-        });
-        ports && cidrs && hosts
-    }
-}
-
-impl HttpRule {
-    /// A header is matched when one of its values is listed, or, for an
-    /// `allow`, when it has values and every one of them is.
-    fn matches(&self, request: &Request<'_>, action: Action) -> bool {
-        let method = self.methods.as_ref().map_or(true, |methods| {
-            methods
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(request.method))
-        });
-        // Servers route a path as sent or percent-decoded, so an `allow`
-        // takes in a path only when both readings match and any other rule
-        // when either does: no spelling slips past a deny or a rewrite.
-        let path = self.paths.as_ref().map_or(true, |paths| {
-            let reads = |decoded| paths.iter().any(|p| p.takes_in(request.path, decoded));
-            if action == Action::Allow {
-                reads(false) && reads(true)
-            } else {
-                reads(false) || reads(true)
-            }
-        });
-        let headers = self.headers.iter().all(|(name, values)| {
-            let mut sent = request.headers.get_all(name.as_str()).iter().peekable();
-            let listed = |value: &hyper::header::HeaderValue| {
-                value
-                    .to_str()
-                    .is_ok_and(|value| values.iter().any(|wanted| wanted == value))
-            };
-            if action == Action::Allow {
-                sent.peek().is_some() && sent.all(listed)
-            } else {
-                sent.any(listed)
-            }
-        });
-        method && path && headers
-    }
-}
-
-impl Egress {
-    /// Whether every connection goes out untouched.
-    pub fn allows_everything(&self) -> bool {
-        self.default == Action::Allow && self.rules.is_empty() && self.resolvable.is_none()
-    }
-
-    /// The first rule whose scope takes in the connection decides it; a rule
-    /// about requests decides it only where its requests can be read.
-    pub fn decide(&self, connection: &Connection<'_>) -> ConnectionVerdict {
-        match self.deciding_rule(connection) {
-            Some(rule) if rule.http.is_some() => {
-                if INTERCEPTED_PORTS.contains(&connection.port) {
-                    ConnectionVerdict::Intercept
-                } else {
-                    ConnectionVerdict::Deny
-                }
-            }
-            Some(EgressRule {
-                action: Action::Allow,
-                ..
-            }) => ConnectionVerdict::Allow,
-            None if self.default == Action::Allow => ConnectionVerdict::Allow,
-            _ => ConnectionVerdict::Deny,
-        }
-    }
-
-    /// The first rule whose scope takes in the connection, if any.
-    pub fn deciding_rule(&self, connection: &Connection<'_>) -> Option<&EgressRule> {
-        self.rules.iter().find(|rule| rule.in_scope(connection))
-    }
-
-    /// The rule that decides one request of an intercepted connection, or
-    /// `None` when none matches and the default does.
-    pub fn decide_request<'r>(
-        &'r self,
-        connection: &Connection<'_>,
-        request: &Request<'_>,
-    ) -> Option<&'r EgressRule> {
-        self.rules.iter().find(|rule| {
-            rule.in_scope(connection)
-                && rule
-                    .http
-                    .as_ref()
-                    .map_or(true, |http| http.matches(request, rule.action))
-        })
-    }
-
-    /// Every exact host name the rules match by address.
-    pub fn exact_hosts(&self) -> impl Iterator<Item = &str> {
-        self.rules
-            .iter()
-            .flat_map(|rule| rule.hosts.iter().flatten())
-            .filter(|host| !host.subdomains)
-            .map(|host| host.name.as_str())
-    }
-
-    /// Whether some rule reads requests, so the guest must trust the
-    /// connections it terminates.
-    pub fn intercepts(&self) -> bool {
-        self.rules.iter().any(|rule| rule.http.is_some())
-    }
-}
 
 /// What the inbound rules make of one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,34 +229,273 @@ pub enum InboundVerdict {
     /// Refused by a rule on the VM's state.
     RefusedForState,
     Refused,
+    /// The port is open only to the VM's owner, and the caller named none.
+    Unauthenticated,
+    /// The caller is known not to act for the VM, which is refused as if it
+    /// did not exist.
+    Hidden,
 }
 
-impl Inbound {
-    pub fn decide(&self, port: u16, caller: Option<IpAddr>, running: bool) -> InboundVerdict {
-        let matched = self.rules.iter().find(|rule| {
-            rule.ports
-                .as_ref()
-                .map_or(true, |ports| ports.contains(&port))
-                && rule.cidrs.as_ref().map_or(true, |cidrs| {
-                    caller.is_some_and(|ip| {
-                        cidrs
+/// One inbound request, as the rules read it.
+pub struct InboundRequest<'a> {
+    pub port: u16,
+    pub caller: Caller,
+    /// The caller's address.
+    pub ip: Option<IpAddr>,
+    pub running: bool,
+    pub headers: &'a hyper::HeaderMap,
+}
+
+impl Network {
+    /// The rules in evaluation order: highest priority first, ties by id.
+    pub fn ranked(&self) -> impl Iterator<Item = (&String, &PolicyRule)> {
+        let mut rules: Vec<_> = self.rules.iter().collect();
+        rules.sort_by_key(|(_, rule)| std::cmp::Reverse(rule.priority));
+        rules.into_iter()
+    }
+
+    fn outbound(&self) -> impl Iterator<Item = &PolicyRule> {
+        self.ranked()
+            .map(|(_, rule)| rule)
+            .filter(|rule| rule.outbound())
+    }
+
+    fn inbound(&self) -> impl Iterator<Item = &PolicyRule> {
+        self.ranked()
+            .map(|(_, rule)| rule)
+            .filter(|rule| !rule.outbound())
+    }
+
+    /// Whether every connection goes out untouched.
+    pub fn allows_every_connection(&self) -> bool {
+        self.outbound().next().is_none() && self.resolvable.is_none()
+    }
+
+    /// What a connection or request no rule matches gets: once a rule
+    /// allows, the rest is denied, as in an allow list.
+    fn allows_unmatched(&self) -> bool {
+        !self.outbound().any(PolicyRule::allows)
+    }
+
+    /// The first outbound rule whose scope takes in the connection decides
+    /// it; a rule on requests is one to intercept it for.
+    pub fn decide(&self, connection: &Connection<'_>) -> ConnectionVerdict {
+        match self.deciding_rule(connection) {
+            Some(rule) if rule.reads_requests() => ConnectionVerdict::Intercept,
+            Some(rule) if rule.allows() => ConnectionVerdict::Allow,
+            None if self.allows_unmatched() => ConnectionVerdict::Allow,
+            _ => ConnectionVerdict::Deny,
+        }
+    }
+
+    /// A rule on requests takes in only connections whose requests can be
+    /// read.
+    pub fn deciding_rule(&self, connection: &Connection<'_>) -> Option<&PolicyRule> {
+        self.outbound().find(|rule| {
+            self.in_scope(rule, connection)
+                && (!rule.reads_requests() || INTERCEPTED_PORTS.contains(&connection.port))
+        })
+    }
+
+    /// The rule that decides one request of an intercepted connection, or
+    /// `None` when none matches.
+    pub fn decide_request(
+        &self,
+        connection: &Connection<'_>,
+        request: &Request<'_>,
+    ) -> Option<&PolicyRule> {
+        self.outbound().find(|rule| {
+            self.in_scope(rule, connection)
+                && (!rule.reads_requests() || self.request_matches(rule, request))
+        })
+    }
+
+    /// Whether a request `decided` by that rule, or by none, goes on.
+    pub fn forwards(&self, decided: Option<&PolicyRule>) -> bool {
+        decided.map_or_else(|| self.allows_unmatched(), |rule| !denies(rule))
+    }
+
+    /// Whether the connection is in `rule`'s scope: its ports, addresses and
+    /// hosts. A host is matched by name where the connection names one, by
+    /// address otherwise; a deny also takes in every connection to its
+    /// hosts' addresses, whatever name it carries.
+    fn in_scope(&self, rule: &PolicyRule, connection: &Connection<'_>) -> bool {
+        let m = rule.criteria();
+        let ports = m.ports.as_ref().map_or(true, |ports| {
+            ports.iter().any(|port| {
+                let (start, end) = port.bounds();
+                (start..=end).contains(&connection.port)
+            })
+        });
+        let ips = m.ips.as_ref().map_or(true, |ips| {
+            ips.iter()
+                .filter_map(|ip| Cidr::parse(ip))
+                .any(|cidr| cidr.contains(connection.ip))
+        });
+        let hosts = m.hosts.as_ref().map_or(true, |hosts| {
+            let by_address = || {
+                hosts
+                    .iter()
+                    .filter(|host| !policy_match::is_wildcard(host))
+                    .any(|host| {
+                        (connection.resolved)(host)
                             .iter()
-                            .filter_map(|cidr| Cidr::parse(cidr))
-                            .any(|cidr| cidr.contains(ip))
+                            .any(|ip| unmapped(*ip) == unmapped(connection.ip))
                     })
+            };
+            connection.name.map_or_else(by_address, |name| {
+                let named = HostPattern::host(name);
+                hosts
+                    .iter()
+                    .any(|host| HostPattern::of(host, self.reading).covers(&named))
+                    || (denies(rule) && by_address())
+            })
+        });
+        ports && ips && hosts
+    }
+
+    /// Methods, paths and headers. A server routes a path as sent or
+    /// percent-decoded, so an `allow` takes in a path only when both
+    /// readings match and any other rule when either does.
+    fn request_matches(&self, rule: &PolicyRule, request: &Request<'_>) -> bool {
+        let m = rule.criteria();
+        let methods = m.methods.as_ref().map_or(true, |methods| {
+            methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(request.method))
+        });
+        let paths = m.paths.as_ref().map_or(true, |paths| {
+            paths.iter().any(|path| {
+                policy_match::path_rule_matches(
+                    path,
+                    request.path,
+                    !rule.allows(),
+                    self.reading.exact,
+                )
+            })
+        });
+        methods && paths && self.headers_match(rule, request.headers)
+    }
+
+    /// Every header the rule names has a listed value: any of the values sent
+    /// for a `deny`, each of them otherwise, since servers differ in which
+    /// copy of a repeated header they read. A value naming a secret the
+    /// policy does not have matches nothing.
+    fn headers_match(&self, rule: &PolicyRule, sent: &hyper::HeaderMap) -> bool {
+        rule.criteria().headers.iter().all(|(name, values)| {
+            let mut sent = sent.get_all(name.as_str()).iter().peekable();
+            let listed = |value: &hyper::header::HeaderValue| {
+                value.to_str().is_ok_and(|value| {
+                    values
+                        .iter()
+                        .any(|wanted| self.filled(wanted).is_some_and(|wanted| wanted == value))
                 })
-                && rule
-                    .vm_state
-                    .map_or(true, |state| (state == VmStateMatch::Running) == running)
+            };
+            if denies(rule) {
+                sent.any(listed)
+            } else {
+                sent.peek().is_some() && sent.all(listed)
+            }
+        })
+    }
+
+    /// `value` with its `${secret:NAME}` filled in; `None` when it names a
+    /// secret the policy does not have.
+    fn filled(&self, value: &str) -> Option<String> {
+        let mut missing = false;
+        let filled = expand(value, |token| {
+            let secret = token.strip_prefix("secret:")?;
+            let found = self.secrets.get(secret).cloned();
+            missing |= found.is_none();
+            found
+        });
+        (!missing).then_some(filled)
+    }
+
+    /// A rewritten header's value: its secrets filled in, a secret the
+    /// policy does not have left as written.
+    pub fn rewritten(&self, value: &str) -> String {
+        expand(value, |token| {
+            self.secrets.get(token.strip_prefix("secret:")?).cloned()
+        })
+    }
+
+    /// Every host a rule names that is not a wildcard, to be matched by
+    /// address.
+    pub fn exact_hosts(&self) -> impl Iterator<Item = &str> {
+        self.outbound()
+            .flat_map(|rule| rule.criteria().hosts.iter().flatten())
+            .filter(|host| !policy_match::is_wildcard(host))
+            .map(String::as_str)
+    }
+
+    /// Whether some rule reads requests, so the guest must trust the
+    /// connections it terminates.
+    pub fn intercepts(&self) -> bool {
+        self.outbound().any(PolicyRule::reads_requests)
+    }
+
+    /// Who may reach the port is decided first: with no inbound `allow`, only
+    /// the VM's owner reaches any port; otherwise only the ports an `allow`
+    /// names, open to anyone unless every such rule admits only the owner.
+    /// Then the first inbound rule that matches decides, and once a rule
+    /// opens a port, a request none matches is refused.
+    pub fn decide_inbound(&self, request: &InboundRequest<'_>) -> InboundVerdict {
+        if let Some(refused) = self.gate(request.port, request.caller) {
+            return refused;
+        }
+        let matched = self.inbound().find(|rule| {
+            let m = rule.criteria();
+            m.ports.as_ref().map_or(true, |ports| {
+                ports.iter().any(|port| port.bounds().0 == request.port)
+            }) && m.ips.as_ref().map_or(true, |ips| {
+                request.ip.is_some_and(|ip| {
+                    ips.iter()
+                        .filter_map(|ip| Cidr::parse(ip))
+                        .any(|cidr| cidr.contains(ip))
+                })
+            }) && m.vm_state.map_or(true, |state| {
+                (state == PolicyMatchVmState::Running) == request.running
+            }) && (!rule.owner_only() || request.caller == Caller::Owner)
+                && self.headers_match(rule, request.headers)
         });
         match matched {
-            Some(rule) if rule.action == Action::Allow => InboundVerdict::Allow,
-            Some(rule) if rule.vm_state.is_some() => InboundVerdict::RefusedForState,
+            Some(rule) if rule.allows() => InboundVerdict::Allow,
+            Some(rule) if rule.criteria().vm_state.is_some() => InboundVerdict::RefusedForState,
             Some(_) => InboundVerdict::Refused,
-            None if self.restricted => InboundVerdict::Refused,
+            None if self.inbound().any(PolicyRule::opens_ports) => InboundVerdict::Refused,
             None => InboundVerdict::Allow,
         }
     }
+
+    fn gate(&self, port: u16, caller: Caller) -> Option<InboundVerdict> {
+        let mut openers = self.inbound().filter(|rule| rule.opens_ports()).peekable();
+        let owner_only = if openers.peek().is_none() {
+            true
+        } else {
+            let naming: Vec<_> = openers
+                .filter(|rule| {
+                    (rule.criteria().ports.iter().flatten()).any(|named| named.bounds().0 == port)
+                })
+                .collect();
+            if naming.is_empty() {
+                return Some(match caller {
+                    Caller::Foreign => InboundVerdict::Hidden,
+                    _ => InboundVerdict::Refused,
+                });
+            }
+            naming.iter().all(|rule| rule.owner_only())
+        };
+        match (owner_only, caller) {
+            (false, _) | (true, Caller::Owner) => None,
+            (true, Caller::Foreign) => Some(InboundVerdict::Hidden),
+            (true, Caller::Anonymous) => Some(InboundVerdict::Unauthenticated),
+        }
+    }
+}
+
+fn denies(rule: &PolicyRule) -> bool {
+    rule.action == policy::PolicyAction::String(policy::PolicyActionString::Deny)
 }
 
 impl ScheduleRule {
@@ -718,36 +549,14 @@ pub fn is_protected(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::literal_string_with_formatting_args)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
 
-    #[test]
-    fn a_name_the_guest_resolves_is_a_host_name_never_an_address() {
-        assert!(is_dns_hostname("api.example.com"));
-        assert!(!is_dns_hostname("10.0.0.1"));
-        assert!(!is_dns_hostname("under_score.example.com"));
-        assert!(!is_dns_hostname("-edge.example.com"));
-    }
-
-    fn host(name: &str, subdomains: bool) -> HostName {
-        HostName {
-            name: name.into(),
-            subdomains,
-            depth: None,
-        }
-    }
-
-    #[test]
-    fn a_host_with_a_depth_takes_in_only_the_names_that_many_labels_below() {
-        let one = HostName {
-            depth: Some(1),
-            ..host("example.com", true)
-        };
-        assert!(one.matches("api.example.com"));
-        assert!(!one.matches("a.api.example.com"));
-        assert!(!one.matches("example.com"));
-        assert!(!one.matches("badexample.com"));
-        assert!(host("example.com", true).matches("a.api.example.com"));
+    fn network(rules: &Value) -> Network {
+        serde_json::from_value(json!({ "rules": rules, "secrets": {"K": "k"} })).unwrap()
     }
 
     fn connection<'a>(ip: &str, port: u16, name: Option<&'a str>) -> Connection<'a> {
@@ -763,38 +572,16 @@ mod tests {
         }
     }
 
-    fn allow_list() -> Egress {
-        Egress {
-            default: Action::Deny,
-            rules: vec![
-                EgressRule {
-                    action: Action::Deny,
-                    hosts: Some(vec![host("bad.example.com", false)]),
-                    ..EgressRule::default()
-                },
-                EgressRule {
-                    action: Action::Allow,
-                    hosts: Some(vec![
-                        host("api.example.com", false),
-                        host("example.org", true),
-                    ]),
-                    ports: Some(vec![[443, 443]]),
-                    ..EgressRule::default()
-                },
-                EgressRule {
-                    action: Action::Allow,
-                    cidrs: Some(vec!["10.1.0.0/16".into()]),
-                    ..EgressRule::default()
-                },
-            ],
-            resolvable: None,
-        }
-    }
-
     #[test]
     fn a_connection_falls_to_the_first_rule_that_takes_it_in() {
-        let egress = allow_list();
-        let verdict = |ip, port, name| egress.decide(&connection(ip, port, name));
+        let allow_list = network(&json!({
+            "bad": {"type": "outbound", "priority": 3, "match": {"hosts": ["bad.example.com"]}, "action": "deny"},
+            "api": {"type": "outbound", "priority": 2,
+                "match": {"hosts": ["api.example.com", "*.example.org"], "ports": [443]}, "action": "allow"},
+            "db": {"type": "outbound", "priority": 1,
+                "match": {"ips": ["10.1.0.0/16"]}, "action": "allow"},
+        }));
+        let verdict = |ip, port, name| allow_list.decide(&connection(ip, port, name));
         assert_eq!(
             verdict("198.51.100.1", 443, Some("api.example.com")),
             ConnectionVerdict::Allow
@@ -818,207 +605,190 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_takes_in_its_hosts_addresses_whatever_name_a_connection_carries() {
-        let egress = Egress {
-            default: Action::Allow,
-            rules: vec![EgressRule {
-                action: Action::Deny,
-                hosts: Some(vec![host("api.example.com", false)]),
-                ..EgressRule::default()
-            }],
-            resolvable: None,
+    fn a_host_takes_in_the_names_its_reading_says() {
+        let deny = |host: &str, reading| Network {
+            reading,
+            ..network(
+                &json!({"d": {"type": "outbound", "priority": 1, "match": {"hosts": [host]}, "action": "deny"}}),
+            )
         };
-        let verdict = |name| egress.decide(&connection("192.0.2.10", 443, name));
-        assert_eq!(verdict(Some("other.example.net")), ConnectionVerdict::Deny);
-        assert_eq!(
-            egress.decide(&connection("192.0.2.99", 443, Some("other.example.net"))),
-            ConnectionVerdict::Allow
-        );
+        let prefix = MatchReading::default();
+        let denied = |network: &Network, name| {
+            network.decide(&connection("198.51.100.1", 443, Some(name))) == ConnectionVerdict::Deny
+        };
+        assert!(denied(
+            &deny("example.com", MatchReading::EXACT),
+            "example.com"
+        ));
+        assert!(!denied(
+            &deny("example.com", MatchReading::EXACT),
+            "api.example.com"
+        ));
+        assert!(denied(&deny("example.com", prefix), "api.example.com"));
+        assert!(denied(
+            &deny("*.example.com", MatchReading::EXACT),
+            "a.b.example.com"
+        ));
+        assert!(!denied(&deny("*.example.com", prefix), "a.b.example.com"));
+        assert!(denied(&deny("*.example.com", prefix), "b.example.com"));
+    }
+
+    #[test]
+    fn a_deny_takes_in_its_hosts_addresses_whatever_name_a_connection_carries() {
+        let deny = network(&json!({"d": {"type": "outbound", "priority": 1,
+            "match": {"hosts": ["api.example.com"]}, "action": "deny"}}));
+        let verdict = |ip| deny.decide(&connection(ip, 443, Some("other.example.net")));
+        assert_eq!(verdict("192.0.2.10"), ConnectionVerdict::Deny);
+        assert_eq!(verdict("192.0.2.99"), ConnectionVerdict::Allow);
     }
 
     #[test]
     fn a_request_rule_intercepts_only_what_it_can_read() {
-        let egress = Egress {
-            default: Action::Allow,
-            rules: vec![EgressRule {
-                action: Action::Allow,
-                hosts: Some(vec![host("api.example.com", false)]),
-                http: Some(HttpRule {
-                    set_headers: [("authorization".into(), "Bearer k".into())].into(),
-                    ..HttpRule::default()
-                }),
-                ..EgressRule::default()
-            }],
-            resolvable: None,
-        };
+        let rewrite = network(&json!({"r": {"type": "outbound", "priority": 1,
+            "match": {"hosts": ["api.example.com"]},
+            "action": {"rewrite": {"headers": {"authorization": "Bearer ${secret:K}"}}}}}));
         let verdict =
-            |port| egress.decide(&connection("192.0.2.10", port, Some("api.example.com")));
+            |port| rewrite.decide(&connection("192.0.2.10", port, Some("api.example.com")));
         assert_eq!(verdict(443), ConnectionVerdict::Intercept);
         assert_eq!(verdict(80), ConnectionVerdict::Intercept);
-        assert_eq!(verdict(22), ConnectionVerdict::Deny);
+        assert_eq!(verdict(22), ConnectionVerdict::Allow);
         assert_eq!(
-            egress.decide(&connection(
-                "198.51.100.1",
-                443,
-                Some("elsewhere.example.net")
-            )),
-            ConnectionVerdict::Allow
+            rewrite.rewritten("Bearer ${secret:K} ${secret:GONE} $$5"),
+            "Bearer k ${secret:GONE} $5"
         );
     }
 
     #[test]
     fn a_request_falls_to_the_first_rule_its_method_path_and_headers_match() {
-        let egress = Egress {
-            default: Action::Deny,
-            rules: vec![
-                EgressRule {
-                    action: Action::Deny,
-                    http: Some(HttpRule {
-                        methods: Some(vec!["DELETE".into()]),
-                        ..HttpRule::default()
-                    }),
-                    ..EgressRule::default()
-                },
-                EgressRule {
-                    action: Action::Allow,
-                    hosts: Some(vec![host("api.example.com", false)]),
-                    http: Some(HttpRule {
-                        paths: Some(vec![PathMatch {
-                            path: "/v1".into(),
-                            below: true,
-                        }]),
-                        headers: [("x-team".into(), vec!["a".into(), "b".into()])].into(),
-                        ..HttpRule::default()
-                    }),
-                    ..EgressRule::default()
-                },
-            ],
-            resolvable: None,
-        };
+        let rules = network(&json!({
+            "no-delete": {"type": "outbound", "priority": 2, "match": {"methods": ["DELETE"]}, "action": "deny"},
+            "v1": {"type": "outbound", "priority": 1, "match": {"hosts": ["api.example.com"],
+                "paths": ["/v1", "/v1/*"], "headers": {"x-team": ["a", "${secret:K}", "${secret:GONE}"]}},
+                "action": "allow"},
+        }));
         let conn = connection("192.0.2.10", 443, Some("api.example.com"));
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("x-team", "b".parse().unwrap());
-        let none = hyper::HeaderMap::new();
-        let mut mixed = headers.clone();
-        mixed.append("x-team", "c".parse().unwrap());
-        let decided = |method, path, headers| {
-            egress
-                .decide_request(
-                    &conn,
-                    &Request {
-                        method,
-                        path,
-                        headers,
-                    },
-                )
-                .map(|rule| rule.action)
+        let headers = |values: &[&str]| {
+            let mut headers = hyper::HeaderMap::new();
+            for value in values {
+                headers.append("x-team", value.parse().unwrap());
+            }
+            headers
         };
-        assert_eq!(decided("POST", "/v1/chat", &headers), Some(Action::Allow));
-        assert_eq!(decided("POST", "/v1", &headers), Some(Action::Allow));
-        assert_eq!(decided("POST", "/v10", &headers), None);
-        assert_eq!(decided("DELETE", "/v1/chat", &headers), Some(Action::Deny));
-        assert_eq!(decided("POST", "/v1/chat", &none), None);
+        let decided = |method, path, sent: &[&str]| {
+            let headers = headers(sent);
+            let request = Request {
+                method,
+                path,
+                headers: &headers,
+            };
+            rules
+                .decide_request(&conn, &request)
+                .map(|rule| rule.priority)
+        };
+        assert_eq!(decided("POST", "/v1/chat", &["k"]), Some(1));
+        assert_eq!(decided("POST", "/v1", &["a"]), Some(1));
+        assert_eq!(decided("POST", "/v10", &["a"]), None);
+        assert_eq!(decided("POST", "/%76%31", &["a"]), None);
+        assert_eq!(decided("DELETE", "/v1/chat", &["a"]), Some(2));
+        assert_eq!(decided("POST", "/v1/chat", &[]), None);
+        assert_eq!(decided("POST", "/v1/chat", &["${secret:GONE}"]), None);
         // An allow takes a header only when every value it was sent is listed.
-        assert_eq!(decided("POST", "/v1/chat", &mixed), None);
+        assert_eq!(decided("POST", "/v1/chat", &["a", "c"]), None);
+        assert!(!rules.forwards(None));
+    }
+
+    fn inbound(
+        network: &Network,
+        port: u16,
+        caller: Caller,
+        running: bool,
+        headers: &hyper::HeaderMap,
+    ) -> InboundVerdict {
+        network.decide_inbound(&InboundRequest {
+            port,
+            caller,
+            ip: Some("203.0.113.7".parse().unwrap()),
+            running,
+            headers,
+        })
     }
 
     #[test]
-    fn a_path_is_read_as_servers_read_it_or_refused() {
-        for (sent, canonical) in [
-            ("/admin", Some("/admin")),
-            ("//admin", Some("/admin")),
-            ("/./admin", Some("/admin")),
-            ("/x/../admin?a=../b", Some("/admin?a=../b")),
-            ("/../../admin", Some("/admin")),
-            ("/%61dmin/", Some("/%61dmin/")),
-            ("/a%2Fb", Some("/a%2Fb")),
-            ("*", Some("*")),
-            ("/a%2F..%2Fadmin", None),
-            ("/%2e%2e%2Fadmin", None),
-            ("/%2561dmin", None),
-            ("/a;b", None),
-            ("/a\\b", None),
-            ("/%00", None),
-            ("admin", None),
-        ] {
-            assert_eq!(canonical_path(sent).as_deref(), canonical, "{sent}");
-        }
-    }
-
-    #[test]
-    fn a_deny_takes_in_every_spelling_of_its_path_and_an_allow_only_its_own() {
-        let rule = |action| EgressRule {
-            action,
-            hosts: None,
-            cidrs: None,
-            ports: None,
-            http: Some(HttpRule {
-                paths: Some(vec![PathMatch {
-                    path: "/admin".into(),
-                    below: true,
-                }]),
-                ..HttpRule::default()
-            }),
-        };
-        let headers = hyper::HeaderMap::new();
-        let request = |path| Request {
-            method: "GET",
-            path,
-            headers: &headers,
-        };
-        let http = |action| rule(action).http.unwrap();
-        for path in ["/admin", "/admin/x", "/%61dmin", "/%61dmin/x"] {
-            assert!(
-                http(Action::Deny).matches(&request(path), Action::Deny),
-                "{path}"
-            );
-        }
-        assert!(http(Action::Allow).matches(&request("/admin/x"), Action::Allow));
-        assert!(!http(Action::Allow).matches(&request("/%61dmin"), Action::Allow));
-        assert!(!http(Action::Deny).matches(&request("/administrator"), Action::Deny));
-    }
-
-    #[test]
-    fn an_inbound_deny_on_the_vm_state_is_told_apart() {
-        let inbound = Inbound {
-            rules: vec![
-                InboundRule {
-                    action: Action::Deny,
-                    ports: None,
-                    cidrs: None,
-                    vm_state: Some(VmStateMatch::Idle),
-                },
-                InboundRule {
-                    action: Action::Deny,
-                    ports: Some(vec![9000]),
-                    cidrs: None,
-                    vm_state: None,
-                },
-            ],
-            restricted: false,
-        };
+    fn a_caller_reaches_only_the_ports_open_to_it() {
+        let none = hyper::HeaderMap::new();
+        let no_policy = Network::default();
+        let decide = |network: &Network, port, caller| inbound(network, port, caller, true, &none);
         assert_eq!(
-            inbound.decide(8080, None, false),
-            InboundVerdict::RefusedForState
+            decide(&no_policy, 8080, Caller::Owner),
+            InboundVerdict::Allow
         );
-        assert_eq!(inbound.decide(8080, None, true), InboundVerdict::Allow);
-        assert_eq!(inbound.decide(9000, None, true), InboundVerdict::Refused);
-        let only_8080 = Inbound {
-            rules: vec![InboundRule {
-                action: Action::Allow,
-                ports: Some(vec![8080]),
-                cidrs: Some(vec!["203.0.113.0/24".into()]),
-                vm_state: None,
-            }],
-            restricted: true,
-        };
-        let caller = Some("203.0.113.7".parse().unwrap());
-        assert_eq!(only_8080.decide(8080, caller, true), InboundVerdict::Allow);
         assert_eq!(
-            only_8080.decide(8081, caller, true),
+            decide(&no_policy, 8080, Caller::Anonymous),
+            InboundVerdict::Unauthenticated
+        );
+        assert_eq!(
+            decide(&no_policy, 8080, Caller::Foreign),
+            InboundVerdict::Hidden
+        );
+        let exposed = network(&json!({
+            "open": {"type": "inbound", "priority": 2, "match": {"ports": [8080]}, "action": "allow"},
+            "owner": {"type": "inbound", "priority": 1, "match": {"ports": [9000]}, "auth": "arker", "action": "allow"},
+        }));
+        assert_eq!(
+            decide(&exposed, 8080, Caller::Anonymous),
+            InboundVerdict::Allow
+        );
+        assert_eq!(
+            decide(&exposed, 9000, Caller::Anonymous),
+            InboundVerdict::Unauthenticated
+        );
+        assert_eq!(decide(&exposed, 9000, Caller::Owner), InboundVerdict::Allow);
+        assert_eq!(
+            decide(&exposed, 3000, Caller::Owner),
             InboundVerdict::Refused
         );
-        assert_eq!(only_8080.decide(8080, None, true), InboundVerdict::Refused);
+        assert_eq!(
+            decide(&exposed, 3000, Caller::Foreign),
+            InboundVerdict::Hidden
+        );
+    }
+
+    #[test]
+    fn an_inbound_deny_keeps_the_owners_access_and_tells_a_state_refusal_apart() {
+        let none = hyper::HeaderMap::new();
+        let rules = network(&json!({
+            "idle": {"type": "inbound", "priority": 2, "match": {"vm_state": "idle"}, "action": "deny"},
+            "9000": {"type": "inbound", "priority": 1, "match": {"ports": [9000]}, "action": "deny"},
+        }));
+        assert_eq!(
+            inbound(&rules, 8080, Caller::Owner, false, &none),
+            InboundVerdict::RefusedForState
+        );
+        assert_eq!(
+            inbound(&rules, 8080, Caller::Owner, true, &none),
+            InboundVerdict::Allow
+        );
+        assert_eq!(
+            inbound(&rules, 9000, Caller::Owner, true, &none),
+            InboundVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn an_inbound_rule_on_a_header_matches_only_its_secret() {
+        let preview = network(&json!({"p": {"type": "inbound", "priority": 1,
+            "match": {"ports": [8080], "headers": {"X-Token": ["${secret:K}"]}}, "action": "allow"}}));
+        let decide = |values: &[&str]| {
+            let mut headers = hyper::HeaderMap::new();
+            for value in values {
+                headers.append("x-token", value.parse().unwrap());
+            }
+            inbound(&preview, 8080, Caller::Anonymous, true, &headers)
+        };
+        assert_eq!(decide(&["k"]), InboundVerdict::Allow);
+        assert_eq!(decide(&[]), InboundVerdict::Refused);
+        assert_eq!(decide(&["${secret:K}"]), InboundVerdict::Refused);
+        assert_eq!(decide(&["k", "u"]), InboundVerdict::Refused);
     }
 
     #[test]

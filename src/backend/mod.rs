@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
-use crate::network::spec::HostName;
-
 pub use crate::api::types::RegistryAuth;
 
 #[derive(Debug, Clone)]
@@ -270,7 +268,7 @@ pub trait VmBackend: Send + Sync + 'static {
         image: &str,
         resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle>;
 
     /// Restore a VM from a snapshot directory, its guest resolving
@@ -279,7 +277,7 @@ pub trait VmBackend: Send + Sync + 'static {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle>;
 
     /// Run a command inside a running VM, in the image's environment.
@@ -343,7 +341,7 @@ pub trait VmBackend: Send + Sync + 'static {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle>;
 
     /// Destroy the VM and release all resources.
@@ -401,7 +399,7 @@ pub trait VmBackend: Send + Sync + 'static {
 
     /// Lets the running guest resolve `names` alone, or every name with
     /// `None`, whichever resolver it asks. A backend that cannot says so.
-    async fn restrict_dns(&self, _vm: &VmHandle, names: Option<&[HostName]>) -> Result<()> {
+    async fn restrict_dns(&self, _vm: &VmHandle, names: Option<&[String]>) -> Result<()> {
         match names {
             None => Ok(()),
             Some(_) => bail!("this backend does not restrict the names a VM resolves"),

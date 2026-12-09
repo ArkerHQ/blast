@@ -46,6 +46,12 @@ pub struct ForkRequest {
     pub policies: Option<serde_json::Value>,
     /// The fork's network rules; a VM fork without them keeps its source's.
     pub network: Option<crate::network::Network>,
+    /// `policies`, read.
+    #[serde(skip)]
+    pub policy_change: Option<crate::network::policy::Change>,
+    /// How the fork's hosts and paths match, as the control plane says.
+    #[serde(skip)]
+    pub reading: Option<policy_match::MatchReading>,
 
     /// The request as it arrived, without its registry credentials: what the
     /// fork's activity is recorded with.
@@ -108,6 +114,8 @@ pub struct Vm {
     pub sessions: Vec<Session>,
     pub resources: VmResources,
     pub network: VmNetwork,
+    /// The API's `VmPolicies`.
+    pub policies: serde_json::Value,
     pub pool_id: Option<String>,
 }
 
