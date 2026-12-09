@@ -73,14 +73,21 @@ fn running(port_file: &str) -> Option<u16> {
 }
 
 /// Listens on every address on a port of the system's choosing, written to
-/// `port_file` once it listens, and relays each connection on a thread.
+/// `port_file` once it listens, and relays each connection on a thread. Of
+/// relays started at once, the first to write `port_file` serves and the
+/// others end.
 fn serve(port_file: &str) {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("listen");
     let port = listener.local_addr().expect("the listening address").port();
-    let partial = format!("{port_file}.partial");
-    std::fs::write(&partial, port.to_string())
-        .and_then(|()| std::fs::rename(&partial, port_file))
-        .expect("write the port file");
+    let partial = format!("{port_file}.{}.partial", std::process::id());
+    std::fs::write(&partial, port.to_string()).expect("write the port");
+    let published = std::fs::hard_link(&partial, port_file);
+    let _ = std::fs::remove_file(&partial);
+    match published {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) => panic!("write the port file: {error}"),
+    }
     for caller in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = relay(caller);
