@@ -14,12 +14,12 @@
 
 ## Quick Start
 
-BLAST runs on Linux with KVM and the SmolVM 1.37.7 release, which it no longer
-installs itself:
+BLAST runs on Linux with KVM and its own build of SmolVM 1.37.7, which it does
+not install itself:
 
 ```bash
 sudo mkdir -p /opt/smolvm
-curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.37.7/smolvm-1.37.7-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" \
+curl -fsSL "https://github.com/ArkerHQ/blast/releases/download/v0.2.0/smolvm-1.37.7-blast-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" \
   | sudo tar -xz -C /opt/smolvm --strip-components=1
 sudo ln -sf /opt/smolvm/smolvm /usr/local/bin/smolvm
 sudo usermod -aG kvm "$USER"   # takes effect at your next login
@@ -48,6 +48,14 @@ curl -X POST localhost:7240/v1/vms/$VM2/runs \
 ```
 
 Set `[api] token`, or keep the worker on localhost: without a token, a standalone worker's API is open to anyone who can reach it.
+
+To set outbound network rules on VMs, put this in `blast.toml` and run `blast --config blast.toml`:
+
+```toml
+[backend]
+kind = "smolvm"
+mediated_egress = true
+```
 
 ## Purpose
 
