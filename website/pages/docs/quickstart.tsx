@@ -13,12 +13,12 @@ const BLOCKS = [
   {
     lang: "bash",
     code: `sudo mkdir -p /opt/smolvm
-curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.37.7/smolvm-1.37.7-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" \\
+curl -fsSL "https://github.com/ArkerHQ/blast/releases/download/v0.2.0/smolvm-1.37.7-blast-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" \\
   | sudo tar -xz -C /opt/smolvm --strip-components=1
 sudo ln -sf /opt/smolvm/smolvm /usr/local/bin/smolvm
 sudo usermod -aG kvm "$USER"   # takes effect at your next login
 
-cargo install --locked --git https://github.com/ArkerHQ/blast --tag v0.1.5
+cargo install --locked --git https://github.com/ArkerHQ/blast --tag v0.2.0
 blast`,
   },
   {
@@ -46,6 +46,12 @@ curl -X POST localhost:7240/v1/vms/$VM2/runs \\
   -H "Content-Type: application/json" \\
   -d '{"command":"echo hello from fork"}'`,
   },
+  {
+    lang: "toml",
+    code: `[backend]
+kind = "smolvm"
+mediated_egress = true`,
+  },
 ];
 
 export async function getStaticProps() {
@@ -68,8 +74,8 @@ export default function QuickstartPage({ highlighted }: { highlighted: string[] 
         <h2 id="install">Install</h2>
         <p>
           Install BLAST on the local or BYOC machine, a Linux machine with
-          KVM. BLAST runs the SmolVM 1.37.7 release, and building it needs a
-          Rust toolchain and a C compiler:
+          KVM. BLAST runs on its own build of SmolVM 1.37.7, and building BLAST
+          needs a Rust toolchain and a C compiler:
         </p>
         <CodeBlock lang="bash" code={BLOCKS[0].code} html={highlighted[0]} />
         <p>
@@ -93,6 +99,15 @@ export default function QuickstartPage({ highlighted }: { highlighted: string[] 
           without a token, a standalone worker&apos;s API is open to anyone
           who can reach it.
         </p>
+
+        <p>
+          To set{" "}
+          <a href="/docs/api/network#egress" className="link">
+            outbound network rules
+          </a>{" "}
+          on VMs, add this to <code>blast.toml</code>:
+        </p>
+        <CodeBlock lang="toml" code={BLOCKS[3].code} html={highlighted[3]} />
 
         <h2 id="fork-and-run">Fork and run</h2>
         <p>Invoke the BLAST API to fork and run sandboxes:</p>
