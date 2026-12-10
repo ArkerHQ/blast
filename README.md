@@ -29,7 +29,7 @@ SmolVM runs unprivileged, so BLAST's user must be able to open `/dev/kvm`; on a
 host without a `kvm` group, run `sudo groupadd -r kvm && sudo chgrp kvm /dev/kvm && sudo chmod 660 /dev/kvm` before `usermod`.
 
 ```bash
-cargo install --locked --git https://github.com/ArkerHQ/blast --tag v0.1.5
+cargo install --locked --git https://github.com/ArkerHQ/blast --tag v0.2.0
 blast
 ```
 
