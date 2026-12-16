@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import pathlib
 import socket
 import subprocess
@@ -112,9 +113,18 @@ def free_port():
     return port
 
 
+def worker_env():
+    env = dict(os.environ)
+    for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[name] = "http://127.0.0.1:1"
+    env["NO_PROXY"] = env["no_proxy"] = ""
+    return env
+
+
 def start(binary, config):
     return subprocess.Popen(
         [binary, "--config", str(config)],
+        env=worker_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -137,8 +147,10 @@ disk_mib = 1024
     path.write_text(f'''port = {port}
 data_dir = {toml_string(data_dir)}
 [backend]
-kind = "smolvm"
-binary = {toml_string(sys.executable)}
+kind = "hypeman"
+endpoint = "http://127.0.0.1:1"
+token = "unused"
+cli_binary = {toml_string(sys.executable)}
 {limits}
 [worker]
 control_plane_endpoint = "http://127.0.0.1:{control_plane}"
@@ -178,8 +190,12 @@ def main():
 
         first = start(binary, config)
         if not ControlPlane.tunnel_opened.wait(5):
-            raise AssertionError("worker did not establish its tunnel")
+            first.terminate()
+            output, _ = first.communicate(timeout=5)
+            raise AssertionError(f"worker did not establish its tunnel: {output}")
 
+        if os.name != "nt" and data_dir.stat().st_mode & 0o077:
+            raise AssertionError("worker data directory is accessible to other users")
         host_identity = (data_dir / "worker_host").read_text().strip()
         if sys.platform == "win32" and not host_identity.startswith("windows:"):
             raise AssertionError(f"unexpected Windows host identity: {host_identity}")
@@ -232,6 +248,7 @@ def main():
             # listener: it reports `left`, forgets its worker id and exits.
             leave = subprocess.run(
                 [binary, "--config", str(config), "leave"],
+                env=worker_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

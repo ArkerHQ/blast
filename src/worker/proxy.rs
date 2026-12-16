@@ -23,6 +23,10 @@ pub fn for_target(target: &Uri) -> Option<Uri> {
 }
 
 fn from(target: &Uri, var: impl Fn(&str) -> Option<String>) -> Option<Uri> {
+    // Plaintext is allowed only on loopback and must never leave the host.
+    if target.scheme_str() == Some("ws") {
+        return None;
+    }
     let host = target.host()?;
     if var("NO_PROXY").is_some_and(|list| exempts(&list, host)) {
         return None;
@@ -130,10 +134,7 @@ mod tests {
             proxy_for("wss://cp.example.com/tunnel", &vars).as_deref(),
             Some("http://proxy.corp:3128/")
         );
-        assert_eq!(
-            proxy_for("ws://cp.example.com/tunnel", &vars).as_deref(),
-            Some("http://other:1/")
-        );
+        assert_eq!(proxy_for("ws://127.0.0.1/tunnel", &vars).as_deref(), None);
     }
 
     #[test]

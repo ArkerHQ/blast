@@ -113,8 +113,8 @@ async fn backend_and_snapshots(cfg: &mut Config, remote: bool) -> Result<Backend
             let backend = SmolvmBackend::new(binary.clone(), cfg.data_dir.clone());
             // SmolVM decides a machine's flows on a host decider on Linux
             // and macOS only.
-            if *mediated_egress && !cfg!(target_os = "linux") {
-                anyhow::bail!("mediated egress requires a Linux build with the guest relay");
+            if *mediated_egress && !cfg!(unix) {
+                anyhow::bail!("mediated egress requires a Linux or macOS build");
             }
             if *mediated_egress {
                 let (binding, listener) = network::decider::EgressBinding::bind(&cfg.data_dir)?;
@@ -317,8 +317,7 @@ async fn serve(cli: &Cli) -> Result<Served> {
         return Ok(Served::Stopped);
     }
 
-    tokio::fs::create_dir_all(&cfg.data_dir)
-        .await
+    durable::create_private_dir_all(&cfg.data_dir)
         .with_context(|| format!("create data_dir {}", cfg.data_dir.display()))?;
     let process_lock = if remote.is_some() {
         worker::lock_connected_membership(&cfg.data_dir)?

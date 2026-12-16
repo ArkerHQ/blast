@@ -71,7 +71,11 @@ pub async fn run(
 
 /// Asks the BLAST listening on `cfg.port` to leave; false when none is.
 async fn ask_running_worker(cfg: &Config) -> Result<bool> {
-    let mut request = reqwest::Client::new().post(format!("http://127.0.0.1:{}{PATH}", cfg.port));
+    let mut request = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .post(format!("http://127.0.0.1:{}{PATH}", cfg.port));
     if let Some(token) = &cfg.api.token {
         request = request.bearer_auth(token);
     }

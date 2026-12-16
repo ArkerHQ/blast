@@ -271,6 +271,12 @@ impl Config {
         // relative path does not mean the same place (the XDG variables
         // SmolVM reads are ignored unless absolute).
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
+        if let BackendConfig::Hypeman { endpoint, .. } = &cfg.backend {
+            validate_transport(endpoint, "https", "http")?;
+        }
+        if let Some(endpoint) = &cfg.worker.object_storage_endpoint {
+            validate_transport(endpoint, "https", "http")?;
+        }
         Ok(cfg)
     }
 

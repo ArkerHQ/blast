@@ -103,13 +103,15 @@ impl ControlPlane {
 
     pub fn new(cfg: &RemoteConfig, worker_id: &str, incarnation: &str) -> Self {
         let (ready, _) = tokio::sync::watch::channel(false);
+        let mut http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        if reqwest::Url::parse(&cfg.endpoint).is_ok_and(|url| url.scheme() == "http") {
+            http = http.no_proxy();
+        }
         Self {
             target: Target::Remote(Remote {
-                http: reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("reqwest client"),
+                http: http.build().expect("reqwest client"),
                 endpoint: cfg.endpoint.clone(),
                 worker_url: format!(
                     "{}/api/v1/pools/{}/workers/{worker_id}",

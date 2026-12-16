@@ -47,8 +47,15 @@ pub struct Bucket {
 
 impl Bucket {
     pub fn new(storage: ObjectStorage, endpoint: Option<String>) -> Self {
+        let mut http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if endpoint
+            .as_ref()
+            .is_some_and(|endpoint| Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http"))
+        {
+            http = http.no_proxy();
+        }
         Self {
-            http: reqwest::Client::builder()
+            http: http
                 .connect_timeout(Duration::from_secs(10))
                 // A stalled transfer fails instead of holding a restore (and
                 // the request waiting on it) forever.
@@ -81,6 +88,7 @@ impl Bucket {
             || format!("https://{bucket}.s3.{region}.amazonaws.com/{path}"),
             |endpoint| format!("{endpoint}/{bucket}/{path}"),
         );
+        crate::config::validate_transport(&url, "https", "http")?;
         Url::parse(&url).context("object url")
     }
 

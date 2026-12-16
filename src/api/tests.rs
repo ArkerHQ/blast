@@ -708,6 +708,7 @@ async fn stalled_guest_port(s: &AppState, backend: &SlowBackend) -> String {
 fn port_request(vm_id: &str) -> axum::extract::Request {
     axum::http::Request::builder()
         .uri(format!("/inbound/{vm_id}/8080/"))
+        .header("blast-caller", "owner")
         .body(axum::body::Body::empty())
         .unwrap()
 }
@@ -763,11 +764,36 @@ async fn a_drain_releases_a_vm_whose_answer_nobody_reads() {
 }
 
 #[tokio::test]
-async fn a_caller_no_control_plane_names_is_anonymous_to_a_vm_with_rules() {
+async fn only_the_tunnel_serves_vm_ingress() {
+    use tower::ServiceExt as _;
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(SlowBackend::default());
     let s = app(dir.path(), backend.clone());
     let vm_id = stalled_guest_port(&s, &backend).await;
+    let local = super::router(s.clone(), None)
+        .oneshot(port_request(&vm_id))
+        .await
+        .unwrap();
+    assert_eq!(local.status(), axum::http::StatusCode::NOT_FOUND);
+    assert!(!serving(&s, &vm_id).await);
+    let tunnel = super::tunnel_router(s)
+        .oneshot(port_request(&vm_id))
+        .await
+        .unwrap();
+    assert_eq!(tunnel.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_caller_no_control_plane_names_is_always_anonymous() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let s = app(dir.path(), backend.clone());
+    let vm_id = stalled_guest_port(&s, &backend).await;
+    let mut unnamed = port_request(&vm_id);
+    unnamed.headers_mut().remove("blast-caller");
+    let refused = super::inbound::relay(&s, unnamed).await.unwrap();
+    assert_eq!(refused.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert!(!serving(&s, &vm_id).await);
     let network = serde_json::from_value(serde_json::json!({"rules": {"r": {
         "type": "outbound", "priority": 1, "action": "deny"}}}))
     .unwrap();
@@ -782,9 +808,9 @@ async fn a_caller_no_control_plane_names_is_anonymous_to_a_vm_with_rules() {
         .await
         .unwrap();
 
-    let unnamed = super::inbound::relay(&s, port_request(&vm_id))
-        .await
-        .unwrap();
+    let mut unnamed = port_request(&vm_id);
+    unnamed.headers_mut().remove("blast-caller");
+    let unnamed = super::inbound::relay(&s, unnamed).await.unwrap();
     let mut owner = port_request(&vm_id);
     owner
         .headers_mut()

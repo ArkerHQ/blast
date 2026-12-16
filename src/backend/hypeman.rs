@@ -39,9 +39,14 @@ impl HypemanBackend {
         token: impl Into<String>,
         cli_binary: impl Into<PathBuf>,
     ) -> Self {
+        let endpoint = endpoint.into().trim_end_matches('/').to_owned();
+        let mut client = Client::builder().redirect(reqwest::redirect::Policy::none());
+        if reqwest::Url::parse(&endpoint).is_ok_and(|url| url.scheme() == "http") {
+            client = client.no_proxy();
+        }
         Self {
-            client: Client::new(),
-            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            client: client.build().expect("reqwest client"),
+            endpoint,
             token: token.into(),
             cli_binary: cli_binary.into(),
         }
