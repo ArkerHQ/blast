@@ -140,6 +140,7 @@ impl WorkerConfig {
         let (Some(api_key), Some(pool_id)) = (&self.api_key, &self.pool_id) else {
             anyhow::bail!("[worker] control_plane_endpoint requires api_key and pool_id");
         };
+        validate_transport(endpoint, "https", "http")?;
         Ok(Some(RemoteConfig {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             api_key: api_key.clone(),
@@ -147,6 +148,25 @@ impl WorkerConfig {
             drain_timeout_secs: self.drain_timeout_secs,
         }))
     }
+}
+
+/// Plaintext is allowed only for a service on the same host.
+pub fn validate_transport(value: &str, secure: &str, local: &str) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(value)?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host().is_none()
+        || !(url.scheme() == secure || (url.scheme() == local && loopback))
+    {
+        anyhow::bail!("endpoint must use {secure}, or {local} on loopback");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -288,6 +308,32 @@ mod tests {
         let path = dir.path().join("blast.toml");
         std::fs::write(&path, toml)?;
         Config::load(Some(&path))
+    }
+
+    #[test]
+    fn transport_requires_encryption_off_loopback() {
+        for (url, secure, local) in [
+            ("https://example.com", "https", "http"),
+            ("http://127.0.0.1:8080", "https", "http"),
+            ("ws://[::1]:8080", "wss", "ws"),
+        ] {
+            assert!(
+                super::validate_transport(url, secure, local).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://example.com",
+            "http://localhost.example.com",
+            "https://user:pass@example.com",
+            "ftp://localhost",
+        ] {
+            assert!(
+                super::validate_transport(url, "https", "http").is_err(),
+                "{url}"
+            );
+        }
+        assert!(super::validate_transport("ws://example.com", "wss", "ws").is_err());
     }
 
     #[test]

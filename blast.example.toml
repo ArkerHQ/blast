@@ -1,4 +1,4 @@
-port = 7240                 # the local API listens on 0.0.0.0:<port>; set [api] token
+port = 7240                 # the local API listens on 127.0.0.1:<port>
 data_dir = "/var/lib/blast"  # also holds worker_id, this worker's identity in a pool, and
                              # snapshots/, the local copy of every suspended VM
 

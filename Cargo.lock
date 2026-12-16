@@ -286,6 +286,7 @@ dependencies = [
  "tracing-subscriber",
  "typify",
  "ulid",
+ "url",
  "urlencoding",
  "webpki-roots 1.0.9",
  "which",

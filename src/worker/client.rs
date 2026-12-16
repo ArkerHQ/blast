@@ -107,6 +107,7 @@ impl ControlPlane {
             target: Target::Remote(Remote {
                 http: reqwest::Client::builder()
                     .timeout(Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("reqwest client"),
                 endpoint: cfg.endpoint.clone(),

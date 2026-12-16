@@ -95,9 +95,8 @@ export default function QuickstartPage({ highlighted }: { highlighted: string[] 
         </p>
         <CodeBlock lang="bash" code={BLOCKS[1].code} html={highlighted[1]} />
         <p>
-          Set <code>[api] token</code>, or keep the worker on localhost:
-          without a token, a standalone worker&apos;s API is open to anyone
-          who can reach it.
+          The API listens on localhost. Set <code>[api] token</code> to
+          restrict access from other local processes.
         </p>
 
         <p>

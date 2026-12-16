@@ -113,7 +113,10 @@ async fn backend_and_snapshots(cfg: &mut Config, remote: bool) -> Result<Backend
             let backend = SmolvmBackend::new(binary.clone(), cfg.data_dir.clone());
             // SmolVM decides a machine's flows on a host decider on Linux
             // and macOS only.
-            if *mediated_egress && cfg!(unix) {
+            if *mediated_egress && !cfg!(target_os = "linux") {
+                anyhow::bail!("mediated egress requires a Linux build with the guest relay");
+            }
+            if *mediated_egress {
                 let (binding, listener) = network::decider::EgressBinding::bind(&cfg.data_dir)?;
                 egress = Some((binding.clone(), listener));
                 Arc::new(backend.with_egress(binding))
@@ -376,11 +379,7 @@ async fn serve(cli: &Cli) -> Result<Served> {
     }
     .layer(tower_http::trace::TraceLayer::new_for_http());
 
-    let host = if remote.is_some() {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
+    let host = "127.0.0.1";
     let addr = format!("{host}:{}", cfg.port);
     let listener = TcpListener::bind(&addr)
         .await
