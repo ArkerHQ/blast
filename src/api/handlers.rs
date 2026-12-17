@@ -617,6 +617,10 @@ pub async fn handle_fork(
     let mut forked = Activity::operation("fork", "completed", Some(record.vm_id.clone()));
     forked.request_body_content.clone_from(&req.recorded);
     forked.api_key_id.clone_from(&req.api_key_id);
+    forked.source_vm_id = source
+        .as_ref()
+        .map(|source| source.vm_id.clone())
+        .or_else(|| req.image.clone());
     if let Err(error) = s.records.activity(forked) {
         tracing::warn!(vm_id = %record.vm_id, err = %error, "persist fork activity failed");
     }
