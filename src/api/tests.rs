@@ -1003,3 +1003,38 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_starts_its_command_once_as_a_background_run() {
+    use tower::ServiceExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let source = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let vm_id = ulid::Ulid::new().to_string();
+    let fork = || {
+        let request = axum::http::Request::post("/v1/fork")
+            .header("content-type", "application/json")
+            .header(VM_ID_HEADER, &vm_id)
+            .body(axum::body::Body::from(
+                serde_json::json!({ "source_vm_id": source, "command": "echo started" })
+                    .to_string(),
+            ))
+            .unwrap();
+        super::router(s.clone(), None).oneshot(request)
+    };
+
+    assert_eq!(fork().await.unwrap().status(), axum::http::StatusCode::OK);
+    // The same VM forked again is refused, and starts nothing.
+    assert_eq!(
+        fork().await.unwrap().status(),
+        axum::http::StatusCode::CONFLICT
+    );
+
+    let runs = s.runs.of_vm(&vm_id).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0].1;
+    assert_eq!(run.command, "echo started");
+    let sessions = s.store.get(&vm_id).await.unwrap().sessions;
+    assert!(sessions.contains_key(run.session_id.as_deref().unwrap()));
+}

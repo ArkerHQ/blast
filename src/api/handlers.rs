@@ -374,7 +374,33 @@ pub async fn post_fork(
             "{VM_ID_HEADER} must be 1 to 128 letters, digits, underscores or hyphens"
         )));
     }
-    handle_fork(&s, vm_id, req).await.map(Json)
+    let command = req.command.clone().filter(|command| !command.is_empty());
+    let api_key_id = req.api_key_id.clone();
+    let vm = handle_fork(&s, vm_id, req).await?;
+    if let Some(command) = command {
+        start_fork_command(&s, &vm.vm_id, command, api_key_id).await;
+    }
+    Ok(Json(vm))
+}
+
+/// Starts a fork's `command` on its new VM as a background run on the
+/// default session, once the fork no longer holds the VM. Never fails the
+/// fork, which already succeeded.
+async fn start_fork_command(
+    s: &AppState,
+    vm_id: &str,
+    command: String,
+    api_key_id: Option<String>,
+) {
+    let run = RunRequest {
+        command: Some(command),
+        time_to_background: Some(0),
+        api_key_id,
+        ..RunRequest::default()
+    };
+    if let Err(error) = super::runs::handle_run(s, vm_id, run, None).await {
+        tracing::warn!(vm_id, err = ?error, "fork command not started");
+    }
 }
 
 /// Refuses fork options this worker cannot honour, rather than
