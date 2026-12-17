@@ -374,33 +374,7 @@ pub async fn post_fork(
             "{VM_ID_HEADER} must be 1 to 128 letters, digits, underscores or hyphens"
         )));
     }
-    let command = req.command.clone().filter(|command| !command.is_empty());
-    let api_key_id = req.api_key_id.clone();
-    let vm = handle_fork(&s, vm_id, req).await?;
-    if let Some(command) = command {
-        start_fork_command(&s, &vm.vm_id, command, api_key_id).await;
-    }
-    Ok(Json(vm))
-}
-
-/// Starts a fork's `command` on its new VM as a background run on the
-/// default session, once the fork no longer holds the VM. Never fails the
-/// fork, which already succeeded.
-async fn start_fork_command(
-    s: &AppState,
-    vm_id: &str,
-    command: String,
-    api_key_id: Option<String>,
-) {
-    let run = RunRequest {
-        command: Some(command),
-        time_to_background: Some(0),
-        api_key_id,
-        ..RunRequest::default()
-    };
-    if let Err(error) = super::runs::handle_run(s, vm_id, run, None).await {
-        tracing::warn!(vm_id, err = ?error, "fork command not started");
-    }
+    handle_fork(&s, vm_id, req).await.map(Json)
 }
 
 /// Refuses fork options this worker cannot honour, rather than
@@ -548,7 +522,7 @@ pub async fn handle_fork(
         .control_plane
         .allocate_vm_id(vm_id)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let _target_vm = lock_vm(s, &vm_id).await;
+    let target_vm = lock_vm(s, &vm_id).await;
     if s.store.get(&vm_id).await.is_some() {
         return Err(ApiError::already_exists(
             "vm",
@@ -641,7 +615,32 @@ pub async fn handle_fork(
     persist_recoverable_fork(s, &record, &handle).await?;
     persist_vm_record(&s.records, &record)?;
     record_fork(s, &record.vm_id, &req, source.as_ref());
+    let record = start_fork_command(s, target_vm, record, &req).await;
     Ok(vm_object(s, record).await)
+}
+
+/// Starts the fork's `command`, if it names one, on its new VM as a background
+/// run on the default session. The fork still holds the lifecycle gate and
+/// `vm_guard`, so a drain or a delete finds the run. Never fails the fork,
+/// which already succeeded. Returns the VM as it is once the run started.
+async fn start_fork_command(
+    s: &AppState,
+    vm_guard: OwnedMutexGuard<()>,
+    record: VmRecord,
+    req: &ForkRequest,
+) -> VmRecord {
+    let Some(command) = req.command.clone().filter(|command| !command.is_empty()) else {
+        return record;
+    };
+    let run = RunRequest {
+        api_key_id: req.api_key_id.clone(),
+        ..RunRequest::default()
+    };
+    let started = super::runs::start_run(s, vm_guard, &record, command, &run, None).await;
+    if let Err(error) = started {
+        tracing::warn!(vm_id = %record.vm_id, err = ?error, "fork command not started");
+    }
+    s.store.get(&record.vm_id).await.unwrap_or(record)
 }
 
 /// The fork's activity: the VM it made, what it was made from, and the

@@ -702,14 +702,24 @@ async fn a_fork_starts_its_command_once_as_a_background_run() {
             .header("content-type", "application/json")
             .header(VM_ID_HEADER, &vm_id)
             .body(axum::body::Body::from(
-                serde_json::json!({ "source_vm_id": source, "command": "echo started" })
+                serde_json::json!({ "source_vm_id": source, "command": "sleep infinity" })
                     .to_string(),
             ))
             .unwrap();
         super::router(s.clone(), None).oneshot(request)
     };
 
-    assert_eq!(fork().await.unwrap().status(), axum::http::StatusCode::OK);
+    // The command never ends, and the fork answers anyway.
+    let forked = tokio::time::timeout(Duration::from_secs(5), fork())
+        .await
+        .expect("the fork waited on its command")
+        .unwrap();
+    assert_eq!(forked.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(forked.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let vm: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(vm["state"], "running", "{vm}");
     // The same VM forked again is refused, and starts nothing.
     assert_eq!(
         fork().await.unwrap().status(),
@@ -719,9 +729,11 @@ async fn a_fork_starts_its_command_once_as_a_background_run() {
     let runs = s.runs.of_vm(&vm_id).await;
     assert_eq!(runs.len(), 1, "{runs:?}");
     let run = &runs[0].1;
-    assert_eq!(run.command, "echo started");
+    assert_eq!(run.command, "sleep infinity");
+    assert_eq!(run.state, crate::store::RunState::Running);
     let sessions = s.store.get(&vm_id).await.unwrap().sessions;
-    assert!(sessions.contains_key(run.session_id.as_deref().unwrap()));
+    let session = &sessions[run.session_id.as_deref().unwrap()];
+    assert_eq!(session.session_idx, 0);
 }
 
 /// A running VM whose port 8080 answers the head of a response and then
