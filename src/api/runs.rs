@@ -255,6 +255,10 @@ pub async fn post_run(
     handle_run(&s, &vm_id, req, idempotency).await
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the VM stays held until its run is recorded"
+)]
 pub async fn handle_run(
     s: &AppState,
     vm_id: &str,

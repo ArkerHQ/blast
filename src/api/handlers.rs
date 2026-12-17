@@ -508,6 +508,10 @@ fn fork_resources(req: &ForkRequest, source: Option<&VmRecord>) -> Result<Resour
     }
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the new VM stays held until its command's run is recorded"
+)]
 pub async fn handle_fork(
     s: &AppState,
     vm_id: Option<String>,
