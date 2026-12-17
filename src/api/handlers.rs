@@ -640,13 +640,22 @@ pub async fn handle_fork(
     let record = s.store.get(&vm_id).await.unwrap_or(record);
     persist_recoverable_fork(s, &record, &handle).await?;
     persist_vm_record(&s.records, &record)?;
-    let mut forked = Activity::operation("fork", "completed", Some(record.vm_id.clone()));
+    record_fork(s, &record.vm_id, &req, source.as_ref());
+    Ok(vm_object(s, record).await)
+}
+
+/// The fork's activity: the VM it made, what it was made from, and the
+/// request as it arrived.
+fn record_fork(s: &AppState, vm_id: &str, req: &ForkRequest, source: Option<&VmRecord>) {
+    let mut forked = Activity::operation("fork", "completed", Some(vm_id.to_owned()));
     forked.request_body_content.clone_from(&req.recorded);
     forked.api_key_id.clone_from(&req.api_key_id);
+    forked.source_vm_id = source
+        .map(|source| source.vm_id.clone())
+        .or_else(|| req.image.clone());
     if let Err(error) = s.records.activity(forked) {
-        tracing::warn!(vm_id = %record.vm_id, err = %error, "persist fork activity failed");
+        tracing::warn!(vm_id, err = %error, "persist fork activity failed");
     }
-    Ok(vm_object(s, record).await)
 }
 
 /// The fork's machine, started under the network it is to have from its

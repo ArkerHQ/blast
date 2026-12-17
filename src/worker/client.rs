@@ -484,6 +484,9 @@ fn encode_activity(activity: &Activity) -> Vec<u8> {
     if let Some(run_id) = &activity.run_id {
         attributes.push(string("run_id", run_id));
     }
+    if let Some(source_vm_id) = &activity.source_vm_id {
+        attributes.push(string("source_vm_id", source_vm_id));
+    }
     if let Some(exit_code) = activity.exit_code {
         attributes.push(string("exit_code", &exit_code.to_string()));
     }

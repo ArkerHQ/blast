@@ -72,6 +72,13 @@ impl VmBackend for SlowBackend {
             out.ended = crate::backend::Ended::Exited(0);
             return Ok(out);
         }
+        // An image VM's working directory, asked for once it boots.
+        if exec.command.contains("pwd") {
+            let mut out = RunOutput::cancelled();
+            out.stdout.bytes = b"/root\n".to_vec();
+            out.ended = crate::backend::Ended::Exited(0);
+            return Ok(out);
+        }
         let echoed = exec.command.split_once("'echo ").map(|(_, rest)| rest);
         if let Some(text) = echoed.and_then(|rest| rest.split('\'').next()) {
             let mut out = RunOutput::cancelled();
@@ -1037,4 +1044,46 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
         crate::network::intercept::REFUSED_BODY,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_is_recorded_with_what_it_was_forked_from() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let source = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let fork = |request: ForkRequest| {
+        let s = s.clone();
+        async move { handle_fork(&s, None, request).await.unwrap().vm_id }
+    };
+
+    let of_vm = fork(ForkRequest {
+        source_vm_id: Some(source.clone()),
+        ..ForkRequest::default()
+    })
+    .await;
+    let of_image = fork(ForkRequest {
+        image: Some("alpine:3.20".into()),
+        ..ForkRequest::default()
+    })
+    .await;
+
+    assert!(s.records.flush(Duration::from_secs(5)).await);
+    let events = std::fs::read_to_string(data.path().join("control-plane/events.jsonl")).unwrap();
+    let source_of = |vm_id: &str| {
+        events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["action"] == "fork" && event["vm_id"] == vm_id)
+            .map(|event| event["source_vm_id"].clone())
+    };
+    assert_eq!(
+        source_of(&of_vm),
+        Some(serde_json::json!(source)),
+        "{events}"
+    );
+    assert_eq!(
+        source_of(&of_image),
+        Some(serde_json::json!("alpine:3.20")),
+        "{events}"
+    );
 }
