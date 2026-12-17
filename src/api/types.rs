@@ -33,6 +33,9 @@ pub struct ForkRequest {
     pub queueing_timeout: Option<u64>,
     pub platforms: Option<Vec<String>>,
     pub layers: Option<Vec<String>>,
+    /// Started on the new VM once it is forked, as a background run on its
+    /// default session.
+    pub command: Option<String>,
 
     // Fields this worker refuses unless they ask for the default.
     pub dockerfile: Option<String>,

@@ -508,6 +508,10 @@ fn fork_resources(req: &ForkRequest, source: Option<&VmRecord>) -> Result<Resour
     }
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the new VM stays held until its command's run is recorded"
+)]
 pub async fn handle_fork(
     s: &AppState,
     vm_id: Option<String>,
@@ -522,7 +526,7 @@ pub async fn handle_fork(
         .control_plane
         .allocate_vm_id(vm_id)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let _target_vm = lock_vm(s, &vm_id).await;
+    let target_vm = lock_vm(s, &vm_id).await;
     if s.store.get(&vm_id).await.is_some() {
         return Err(ApiError::already_exists(
             "vm",
@@ -615,7 +619,32 @@ pub async fn handle_fork(
     persist_recoverable_fork(s, &record, &handle).await?;
     persist_vm_record(&s.records, &record)?;
     record_fork(s, &record.vm_id, &req, source.as_ref());
+    let record = start_fork_command(s, target_vm, record, &req).await;
     Ok(vm_object(s, record).await)
+}
+
+/// Starts the fork's `command`, if it names one, on its new VM as a background
+/// run on the default session. The fork still holds the lifecycle gate and
+/// `vm_guard`, so a drain or a delete finds the run. Never fails the fork,
+/// which already succeeded. Returns the VM as it is once the run started.
+async fn start_fork_command(
+    s: &AppState,
+    vm_guard: OwnedMutexGuard<()>,
+    record: VmRecord,
+    req: &ForkRequest,
+) -> VmRecord {
+    let Some(command) = req.command.clone().filter(|command| !command.is_empty()) else {
+        return record;
+    };
+    let run = RunRequest {
+        api_key_id: req.api_key_id.clone(),
+        ..RunRequest::default()
+    };
+    let started = super::runs::start_run(s, vm_guard, &record, command, &run, None).await;
+    if let Err(error) = started {
+        tracing::warn!(vm_id = %record.vm_id, err = ?error, "fork command not started");
+    }
+    s.store.get(&record.vm_id).await.unwrap_or(record)
 }
 
 /// The fork's activity: the VM it made, what it was made from, and the

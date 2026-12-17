@@ -689,6 +689,53 @@ async fn a_fork_its_caller_stopped_waiting_for_still_makes_its_vm() {
         .expect("the abandoned fork's VM never started");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_starts_its_command_once_as_a_background_run() {
+    use tower::ServiceExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let source = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let vm_id = ulid::Ulid::new().to_string();
+    let fork = || {
+        let request = axum::http::Request::post("/v1/fork")
+            .header("content-type", "application/json")
+            .header(VM_ID_HEADER, &vm_id)
+            .body(axum::body::Body::from(
+                serde_json::json!({ "source_vm_id": source, "command": "sleep infinity" })
+                    .to_string(),
+            ))
+            .unwrap();
+        super::router(s.clone(), None).oneshot(request)
+    };
+
+    // The command never ends, and the fork answers anyway.
+    let forked = tokio::time::timeout(Duration::from_secs(5), fork())
+        .await
+        .expect("the fork waited on its command")
+        .unwrap();
+    assert_eq!(forked.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(forked.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let vm: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(vm["state"], "running", "{vm}");
+    // The same VM forked again is refused, and starts nothing.
+    assert_eq!(
+        fork().await.unwrap().status(),
+        axum::http::StatusCode::CONFLICT
+    );
+
+    let runs = s.runs.of_vm(&vm_id).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0].1;
+    assert_eq!(run.command, "sleep infinity");
+    assert_eq!(run.state, crate::store::RunState::Running);
+    let sessions = s.store.get(&vm_id).await.unwrap().sessions;
+    let session = &sessions[run.session_id.as_deref().unwrap()];
+    assert_eq!(session.session_idx, 0);
+}
+
 /// A running VM whose port 8080 answers the head of a response and then
 /// stalls, so its answer never ends on its own.
 async fn stalled_guest_port(s: &AppState, backend: &SlowBackend) -> String {
