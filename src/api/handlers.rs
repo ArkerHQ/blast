@@ -1333,6 +1333,14 @@ pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle
     }
 }
 
+pub async fn get_ready(State(s): State<AppState>) -> StatusCode {
+    if !s.draining.load(Ordering::SeqCst) && s.control_plane.is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 pub async fn get_live() -> StatusCode {
     StatusCode::OK
 }
