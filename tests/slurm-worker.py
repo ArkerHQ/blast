@@ -71,7 +71,7 @@ try:
         config.write_text(config.read_text().split("[worker]")[0])
         job = subprocess.check_output([
             "sbatch", "--parsable", "--cpus-per-task=2", "--mem=4G", "--gres=kvm:1",
-            "--time=00:05:00", "--output", str(root / "standalone.log"),
+            "--time=00:05:00", "--signal=B:USR1@120", "--output", str(root / "standalone.log"),
             str(repo / "deploy/slurm/worker.sbatch"), str(config),
         ], text=True).strip().split(";")[0]
         import urllib.request
