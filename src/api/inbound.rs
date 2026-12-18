@@ -177,9 +177,6 @@ async fn refusal(
                 ApiError::bad_request(format!("{CALLER_HEADER} is not a caller"))
             })?),
         };
-    if caller.is_none() && rules.rules.is_empty() {
-        return Ok(None);
-    }
     // `vm_state` is the VM's API state.
     let running = super::handlers::api_state_str(&find_vm(s, vm_id).await?) == "running";
     let ip = headers

@@ -460,7 +460,7 @@ impl SmolvmBackend {
     async fn connect_relayed(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         if RELAY.is_empty() {
-            bail!("this BLAST build has no in-VM relay, which only a Linux build embeds");
+            bail!("this BLAST build has no Linux guest relay");
         }
         let mut fresh = false;
         loop {
@@ -595,10 +595,10 @@ impl SmolvmBackend {
     }
 
     /// Writes registry credentials scoped to one image pull.
-    async fn write_scoped_registry_config(image: &str, auth: &RegistryAuth) -> Result<PathBuf> {
+    fn write_scoped_registry_config(image: &str, auth: &RegistryAuth) -> Result<PathBuf> {
         let registry = super::extract_registry(image);
         let dir = std::env::temp_dir().join(format!("blast-smolvm-auth-{}", ulid::Ulid::new()));
-        tokio::fs::create_dir_all(&dir).await?;
+        crate::durable::create_private_dir_all(&dir)?;
         let config_path = dir.join("config.toml");
         let contents = format!(
             "[images.registries.\"{}\"]\nusername = \"{}\"\npassword = \"{}\"\n",
@@ -606,7 +606,7 @@ impl SmolvmBackend {
             toml_escape(&auth.username),
             toml_escape(&auth.password),
         );
-        tokio::fs::write(&config_path, contents).await?;
+        crate::durable::write_private_atomic(&config_path, contents.as_bytes())?;
         Ok(config_path)
     }
 
@@ -646,7 +646,7 @@ impl VmBackend for SmolvmBackend {
         let storage_gib = resources.disk_mib.div_ceil(1024).max(1).to_string();
 
         let cred_file = match registry_auth {
-            Some(auth) => Some(Self::write_scoped_registry_config(image, auth).await?),
+            Some(auth) => Some(Self::write_scoped_registry_config(image, auth)?),
             None => None,
         };
         // `machine create` only registers the config; for an `--image`
@@ -1012,6 +1012,41 @@ impl VmBackend for SmolvmBackend {
 mod tests {
     use super::*;
     use crate::backend::{Ended, Stdout};
+
+    #[test]
+    fn the_embedded_relay_runs_in_a_linux_guest_of_the_hosts_architecture() {
+        assert_eq!(&super::RELAY[..4], b"\x7fELF");
+        let machine = u16::from_le_bytes(super::RELAY[18..20].try_into().unwrap());
+        let expected = match std::env::consts::ARCH {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            arch => panic!("unsupported guest architecture: {arch}"),
+        };
+        assert_eq!(machine, expected);
+    }
+
+    #[test]
+    fn scoped_registry_credentials_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = SmolvmBackend::write_scoped_registry_config(
+            "ubuntu:24.04",
+            &RegistryAuth {
+                username: "test".to_owned(),
+                password: "secret".to_owned(),
+            },
+        )
+        .unwrap();
+        let directory = path.parent().unwrap();
+        assert_eq!(
+            std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     /// The terminal wrapper under `session_leader` or not, with a `setsid`
     /// that says it ran: what the command printed. It runs in a Linux guest,

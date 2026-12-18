@@ -1,7 +1,6 @@
 //! The HTTP proxy a worker's tunnel reaches its control plane through, read
 //! from the `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` variables the
-//! heartbeat's HTTP client also reads. `NO_PROXY` is read by name only (see
-//! [`exempts`]), not by address range.
+//! heartbeat's HTTP client also reads.
 
 use std::fmt::Write as _;
 
@@ -23,6 +22,10 @@ pub fn for_target(target: &Uri) -> Option<Uri> {
 }
 
 fn from(target: &Uri, var: impl Fn(&str) -> Option<String>) -> Option<Uri> {
+    // Plaintext is allowed only on loopback and must never leave the host.
+    if target.scheme_str() == Some("ws") {
+        return None;
+    }
     let host = target.host()?;
     if var("NO_PROXY").is_some_and(|list| exempts(&list, host)) {
         return None;
@@ -41,15 +44,24 @@ fn from(target: &Uri, var: impl Fn(&str) -> Option<String>) -> Option<Uri> {
     proxy.parse().ok()
 }
 
-/// `NO_PROXY` as curl reads it: `*`, or names matched exactly or as a domain
-/// suffix (`example.com` and `.example.com` both exempt `api.example.com`).
+/// `NO_PROXY` matches addresses, CIDRs, `*`, or domain suffixes.
 fn exempts(list: &str, host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let address = host.parse::<std::net::IpAddr>().ok();
     list.split(',')
         .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|entry| !entry.is_empty())
         .any(|entry| {
-            let entry = entry.split(':').next().unwrap_or_default();
+            if let Some(network) = crate::network::spec::Cidr::parse(&entry) {
+                return address.is_some_and(|ip| network.contains(ip));
+            }
+            let entry = entry.strip_prefix('[').map_or_else(
+                || entry.split(':').next().unwrap_or_default(),
+                |rest| rest.split_once(']').map_or(rest, |(host, _)| host),
+            );
             entry == "*"
                 || host == entry
                 || host
@@ -61,9 +73,12 @@ fn exempts(list: &str, host: &str) -> bool {
 /// A TCP stream to `host:port` through `proxy`'s `CONNECT`.
 pub async fn connect(proxy: &Uri, host: &str, port: u16) -> Result<TcpStream> {
     if proxy.scheme_str().is_some_and(|scheme| scheme != "http") {
-        bail!("proxy {proxy}: only an http:// proxy is supported");
+        bail!("only an http:// proxy is supported");
     }
-    let proxy_host = proxy.host().context("proxy url names no host")?;
+    let proxy_host = proxy
+        .host()
+        .context("proxy url names no host")?
+        .trim_matches(['[', ']']);
     let proxy_port = proxy.port_u16().unwrap_or(80);
     let mut stream = TcpStream::connect((proxy_host, proxy_port))
         .await
@@ -130,10 +145,7 @@ mod tests {
             proxy_for("wss://cp.example.com/tunnel", &vars).as_deref(),
             Some("http://proxy.corp:3128/")
         );
-        assert_eq!(
-            proxy_for("ws://cp.example.com/tunnel", &vars).as_deref(),
-            Some("http://other:1/")
-        );
+        assert_eq!(proxy_for("ws://127.0.0.1/tunnel", &vars).as_deref(), None);
     }
 
     #[test]
@@ -150,6 +162,25 @@ mod tests {
         assert_eq!(with("api.example.com:443"), None);
         assert!(with("notexample.com").is_some());
         assert!(with("other.com").is_some());
+    }
+
+    #[test]
+    fn private_networks_and_ipv6_bypass_the_proxy_only_when_named() {
+        let vars = [
+            ("HTTPS_PROXY", "http://proxy.corp:3128"),
+            ("NO_PROXY", "100.64.0.0/10,10.0.0.0/8,fd00::/8,[::1]"),
+        ];
+        for target in [
+            "wss://100.100.100.100/tunnel",
+            "wss://10.1.2.3/tunnel",
+            "wss://[fd00::123]/tunnel",
+            "wss://[::1]/tunnel",
+        ] {
+            assert_eq!(proxy_for(target, &vars), None, "{target}");
+        }
+        for target in ["wss://192.0.2.1/tunnel", "wss://[2001:db8::1]/tunnel"] {
+            assert!(proxy_for(target, &vars).is_some(), "{target}");
+        }
     }
 
     #[test]

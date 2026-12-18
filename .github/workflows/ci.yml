@@ -38,11 +38,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux guest target on macOS
+        if: runner.os == 'macOS'
+        run: |
+          arch=$(rustc -vV | sed -n 's/^host: \([^-]*\).*/\1/p')
+          rustup target add "$arch-unknown-linux-musl"
       - uses: Swatinem/rust-cache@v2
       - name: Build native binary
         run: cargo build --bin blast
       - name: Run native Rust tests
         run: cargo test --bin blast
       - name: Run connected-worker process test
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         run: python tests/membership-fence.py target/debug/blast.exe
+      - name: Run connected-worker process test on Unix
+        if: runner.os != 'Windows'
+        run: python3 tests/membership-fence.py target/debug/blast

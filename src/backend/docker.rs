@@ -48,9 +48,11 @@ impl DockerBackend {
         let config = serde_json::json!({ "auths": { key: { "auth": auth_b64 } } });
 
         let dir = std::env::temp_dir().join(format!("blast-docker-auth-{}", ulid::Ulid::new()));
-        tokio::fs::create_dir_all(&dir).await?;
-        let write_result =
-            tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&config)?).await;
+        crate::durable::create_private_dir_all(&dir)?;
+        let write_result = crate::durable::write_private_atomic(
+            &dir.join("config.json"),
+            &serde_json::to_vec(&config)?,
+        );
 
         let pull_result = match write_result {
             Ok(()) => Command::new("docker")
