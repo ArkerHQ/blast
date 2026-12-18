@@ -24,7 +24,7 @@ Prepare each node before applying the manifest:
      --from-literal=join-key='...' \
      --from-literal=local-api-token='...'
    kubectl -n blast-system create secret generic blast-network-key \
-     --from-file=key=/path/to/pool-network.key
+     --from-file=network-key=/path/to/pool-network.key
    kubectl apply -f /tmp/blast-worker.json
    ```
 

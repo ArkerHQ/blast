@@ -39,6 +39,8 @@ disk_mib = 16384
 [lifecycle]
 pause_ttl_secs = 3600
 suspend_ttl_secs = 3600
+[worker]
+network_key_file = "/run/blast-network/key"
 """
     if item["kind"] == "DaemonSet":
         spec=item["spec"]["template"]["spec"]
@@ -50,10 +52,13 @@ suspend_ttl_secs = 3600
         container["resources"]["limits"]={"cpu":"2","memory":"4Gi","devices.kubevirt.io/kvm":"1"}
         for volume in spec["volumes"]:
             if volume["name"] == "data":
-                volume["hostPath"]["path"]="/var/lib/blast-real-smoke"
+                volume["hostPath"]["path"]="/var/lib/blast-real-smoke-" + sys.argv[4]
 json.dump({"apiVersion":"v1","kind":"List","items":objects},sys.stdout)
-' "$namespace" "$image" "$KVM_GROUP_ID" | kubectl apply -f -
+' "$namespace" "$image" "$KVM_GROUP_ID" "${tmp##*/}" | kubectl apply -f -
 kubectl -n "$namespace" create secret generic blast-pool --from-literal=join-key=unused --from-literal=local-api-token=validation-only
+python3 -c 'import secrets,sys; open(sys.argv[1], "w").write(secrets.token_hex(32))' "$tmp/network-key"
+chmod 600 "$tmp/network-key"
+kubectl -n "$namespace" create secret generic blast-network-key --from-file=network-key="$tmp/network-key"
 cat > "$tmp/restart" <<EOF2
 #!/bin/bash
 set -euo pipefail

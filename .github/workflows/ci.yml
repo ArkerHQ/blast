@@ -16,6 +16,22 @@ jobs:
       - name: No vendor names in tracked files
         run: ./scripts/check-neutral-names.sh
 
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Check website dependencies and static export
+        working-directory: website
+        run: |
+          npm ci
+          npm audit --audit-level=moderate
+          npm run build
+
   worker-image:
     runs-on: ubuntu-latest
     steps:
