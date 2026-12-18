@@ -63,8 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux guest target on macOS
-        if: runner.os == 'macOS'
+      - name: Install Linux guest target
+        if: runner.os != 'Linux'
+        shell: bash
         run: |
           arch=$(rustc -vV | sed -n 's/^host: \([^-]*\).*/\1/p')
           rustup target add "$arch-unknown-linux-musl"

@@ -72,6 +72,12 @@ impl VmBackend for SlowBackend {
             out.ended = crate::backend::Ended::Exited(0);
             return Ok(out);
         }
+        // Installing the supervisor's static reader is separate from a user run.
+        if exec.command.starts_with("test -x ") {
+            let mut out = RunOutput::cancelled();
+            out.ended = crate::backend::Ended::Exited(0);
+            return Ok(out);
+        }
         // An image VM's working directory, asked for once it boots.
         if exec.command.contains("pwd") {
             let mut out = RunOutput::cancelled();

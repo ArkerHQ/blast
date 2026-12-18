@@ -48,10 +48,10 @@ try:
     secret = {"test": "snapshot-policy-test"}
     written_network = call("PUT", f"/v1/vms/{vm}/network", {"rules": rules, "secrets": secret})
     rules = written_network["rules"]
-    assert run(vm, "printf parent > /tmp/blast-persist; printf ready") == "ready"
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(lambda i: run(vm, f"printf task-{i}"), range(4)))
     assert results == [f"task-{i}" for i in range(4)], results
+    assert run(vm, "printf parent > /tmp/blast-persist; printf ready") == "ready"
     content = b"sync-and-run"
     written = call("POST", f"/v1/vms/{vm}/sync", {"op": "write", "writes": [{
         "path": "/tmp/blast-sync", "size": len(content),
