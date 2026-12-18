@@ -3,9 +3,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 unsafe extern "C" {
+    fn setsid() -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn poll(fds: *mut PollFd, count: Nfds, timeout: i32) -> i32;
 }
@@ -33,6 +36,28 @@ fn main() {
 
 fn capture() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--setsid") {
+        if unsafe { setsid() } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (start, input) = if args.get(2).map(String::as_str) == Some("--stdin") {
+            let fifo = args
+                .get(3)
+                .ok_or_else(|| io::Error::other("missing FIFO"))?;
+            (4, Some(std::fs::File::open(fifo)?))
+        } else {
+            (2, None)
+        };
+        let program = args
+            .get(start)
+            .ok_or_else(|| io::Error::other("missing program"))?;
+        let mut command = Command::new(program);
+        command.args(&args[start + 1..]);
+        if let Some(input) = input {
+            command.stdin(Stdio::from(input));
+        }
+        return Err(command.exec());
+    }
     let limit: usize = args.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

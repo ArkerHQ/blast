@@ -493,9 +493,13 @@ d="$base/$1""#;
 const KEPT: usize = OUTPUT_LIMIT + 1;
 
 fn supervise_command(command: &str, id: &str) -> String {
+    supervise_with_reader(command, id, None)
+}
+
+fn supervise_with_reader(command: &str, id: &str, reader: Option<&str>) -> String {
     format!(
         "sh -c {} sh {} {} {KEPT}",
-        shell_quote(&scripted(SUPERVISE)),
+        shell_quote(&scripted(SUPERVISE, reader)),
         run_dir(id),
         shell_quote(command),
     )
@@ -504,19 +508,23 @@ fn supervise_command(command: &str, id: &str) -> String {
 fn stop_command(id: &str) -> String {
     format!(
         "sh -c {} sh {} {KEPT}",
-        shell_quote(&scripted(STOP)),
+        shell_quote(&scripted(STOP, None)),
         run_dir(id)
     )
 }
 
 /// `script` with the run directory in `$d`, the stream reader in `$keep`
 /// and [`DRAIN`] defined.
-fn scripted(script: &str) -> String {
+fn scripted(script: &str, reader: Option<&str>) -> String {
     #[cfg(test)]
     let keep = concat!(env!("OUT_DIR"), "/host-capture");
     #[cfg(not(test))]
     let keep = GUEST_CAPTURE;
-    format!("keep={}\n{RUN_DIRS}\n{DRAIN}\n{script}", shell_quote(keep))
+    format!(
+        "helper={}\nkeep={}\n{RUN_DIRS}\n{DRAIN}\n{script}",
+        shell_quote(keep),
+        shell_quote(reader.unwrap_or(keep))
+    )
 }
 
 const GUEST_CAPTURE: &str = "/tmp/.blast-capture-v1";
@@ -561,7 +569,8 @@ const DRAIN: &str = r#"drain() {
     : > "$directory/drain" 2>/dev/null || return 0
     stream=out
     for reader in $(cat "$1" 2>/dev/null); do
-        while [ ! -f "$directory/$stream.drained" ] && kill -0 "$reader" 2>/dev/null; do
+        # STOP owns a directory it has moved. The original supervisor exits.
+        while [ -d "$directory" ] && [ ! -f "$directory/$stream.drained" ] && kill -0 "$reader" 2>/dev/null; do
             sleep 0.01 2>/dev/null || return 0
         done
         stream=err
@@ -577,12 +586,11 @@ const DRAIN: &str = r#"drain() {
 /// command runs unsupervised.
 const SUPERVISE: &str = r#"shell=sh; command -v bash >/dev/null 2>&1 && shell=bash
 mkdir -p "$d" 2>/dev/null && mkfifo "$d/o" "$d/e" 2>/dev/null || exec "$shell" -c "$2"
-detach=; command -v setsid >/dev/null 2>&1 && detach=setsid
-( cd "$d" && exec $detach "$keep" "$3" out <o ) >/dev/null 2>&1 &
+( cd "$d" && exec "$helper" --setsid --stdin o "$keep" "$3" out ) >/dev/null 2>&1 &
 readers=$!
-( cd "$d" && exec $detach "$keep" "$3" err <e ) >/dev/null 2>&1 &
+( cd "$d" && exec "$helper" --setsid --stdin e "$keep" "$3" err ) >/dev/null 2>&1 &
 echo "$readers $!" >"$d/readers"
-( exec $detach "$shell" -c "$2" ) </dev/null >"$d/o" 2>"$d/e" &
+( exec "$helper" --setsid "$shell" -c "$2" ) </dev/null >"$d/o" 2>"$d/e" &
 echo $! >"$d/pid"
 wait $!
 status=$?
@@ -836,7 +844,6 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&left.stdout.bytes).trim(), "1");
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_delayed_reader_keeps_binary_output_before_returning() {
         use std::os::unix::fs::PermissionsExt;
@@ -856,11 +863,11 @@ mod tests {
         let id = ulid::Ulid::new().to_string();
         let tag = format!("6{}", std::process::id());
         let cancel = CancellationToken::new();
-        let supervised = supervise_command(
+        let supervised = supervise_with_reader(
             &format!("sleep {tag} & printf 'A\\000B'; printf 'C\\000D' >&2"),
             &id,
-        )
-        .replace(capture, &reader.to_string_lossy());
+            Some(&reader.to_string_lossy()),
+        );
         let out = exec_client(
             sh(&supervised),
             &exec(Some(Duration::from_secs(5)), Stdout::Capture, &cancel),
@@ -906,14 +913,14 @@ mod tests {
             }
             stop.cancel();
         });
-        let supervised = supervise_command(
+        let supervised = supervise_with_reader(
             &format!(
                 "printf 'A\\000B'; printf 'C\\000D' >&2; touch {}; sleep 30",
                 shell_quote(&ready.to_string_lossy())
             ),
             &id,
-        )
-        .replace(capture, &reader.to_string_lossy());
+            Some(&reader.to_string_lossy()),
+        );
         let out = exec_client(
             sh(&supervised),
             &exec(Some(Duration::from_secs(5)), Stdout::Capture, &cancel),
@@ -948,6 +955,37 @@ mod tests {
         assert_eq!(stopped.stderr.bytes, b"C\0D");
     }
 
+    #[tokio::test]
+    async fn a_supervisor_relinquishes_readers_when_stop_takes_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("run");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("readers"), std::process::id().to_string()).unwrap();
+        let script = format!(
+            "{DRAIN}\ndrain {}",
+            shell_quote(&directory.join("readers").to_string_lossy())
+        );
+        let draining = tokio::spawn(async move {
+            exec_client(sh(&script), &Exec::internal("", Stdout::Capture))
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.join("drain").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::rename(&directory, temp.path().join("stopped")).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), draining)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.ended, Ended::Exited(0));
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_supervised_command_keeps_its_output_in_memory() {
         let id = ulid::Ulid::new().to_string();
