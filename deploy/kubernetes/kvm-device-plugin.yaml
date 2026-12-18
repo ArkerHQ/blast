@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: blast-kvm-device-plugin
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: blast-kvm-device-plugin}
+  template:
+    metadata:
+      labels: {app: blast-kvm-device-plugin}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        blastproject.org/worker: "true"
+      tolerations:
+        - key: blastproject.org/worker
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      containers:
+        - name: plugin
+          image: squat/generic-device-plugin@sha256:a6bbfb74a0baed55959626dd92534a33eec6d5c78407c711f1b0e7c1c0d1355c
+          args:
+            - --domain=devices.kubevirt.io
+            - --device={"name":"kvm","groups":[{"paths":[{"path":"/dev/kvm"}]}]}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 20Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: devices, mountPath: /var/lib/kubelet/device-plugins}
+            - {name: kvm, mountPath: /dev/kvm, readOnly: true}
+      volumes:
+        - name: devices
+          hostPath: {path: /var/lib/kubelet/device-plugins, type: Directory}
+        - name: kvm
+          hostPath: {path: /dev/kvm, type: CharDevice}

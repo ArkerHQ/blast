@@ -51,6 +51,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check the local worker without requiring curl or a shell.
+    Health {
+        #[arg(long)]
+        ready: bool,
+    },
     /// Leave the control plane's pool for good
     ///
     /// The running BLAST hands its VMs back, reports `left`, forgets its
@@ -304,6 +309,19 @@ async fn unconfigured_pool(store: &Store) -> Resources {
 
 async fn serve(cli: &Cli) -> Result<Served> {
     let mut cfg = Config::load(cli.config.as_deref())?;
+    if let Some(Command::Health { ready }) = cli.command {
+        let path = if ready { "/health/ready" } else { "/v1/live" };
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?
+            .get(format!("http://127.0.0.1:{}{path}", cfg.port))
+            .send()
+            .await?
+            .error_for_status()?;
+        return Ok(Served::Stopped);
+    }
     let remote = cfg.worker.remote()?;
     cfg.validate_resources(remote.is_some())?;
     let platform = configured_platform(cli, &cfg)?;

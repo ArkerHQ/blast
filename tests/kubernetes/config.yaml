@@ -11,13 +11,13 @@ data:
     kind = "smolvm"
     binary = "/usr/local/bin/fake-smolvm"
     [worker]
-    control_plane_endpoint = "http://blast-control-plane:8080"
+    control_plane_endpoint = "https://blast-control-plane:8080"
     pool_id = "00000000-0000-0000-0000-000000000001"
     storage_dir = "/var/lib/blast/durable"
     drain_timeout_secs = 20
     [resources]
     vcpu = 2
-    memory_mib = 512
+    memory_mib = 1536
     disk_mib = 2048
     admission_queue_secs = 5
     [lifecycle]

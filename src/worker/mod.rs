@@ -216,7 +216,12 @@ impl Worker {
             advertised: advertised.clone(),
             tunnel_url_tx: url_tx,
         }));
-        let tunnel_task = tokio::spawn(tunnel::run(url_rx, cfg.api_key.clone(), tunnel_router));
+        let tunnel_task = tokio::spawn(tunnel::run(
+            url_rx,
+            cfg.api_key.clone(),
+            tunnel_router,
+            control_plane.clone(),
+        ));
 
         Ok(Self {
             id: worker_id,

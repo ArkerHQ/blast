@@ -6,32 +6,29 @@ DaemonSet, not a scalable Deployment: the worker identity and warm VM state in
 
 Prepare each node before applying the manifest:
 
-1. Install a compatible `smolvm` and BLAST image. Replace the example image
-   with an immutable digest.
-2. Create `/var/lib/blast`, owned by uid/gid `65532`, on node-local durable
-   storage. Do not use a shared volume and do not copy this directory between
-   nodes.
-3. Install the KubeVirt KVM device plugin, which advertises
-   `devices.kubevirt.io/kvm` and injects `/dev/kvm` with its device-cgroup
-   permission. Keep the pod non-root. If the plugin preserves restrictive
-   host ownership, configure its device permissions for uid/gid `65532`.
-4. Label and taint the node:
+1. Build the worker image with `docker build -f deploy/kubernetes/Dockerfile -t YOUR_IMAGE .`
+   and publish it to a registry your nodes can pull. Use an immutable digest.
+2. Label each Linux node with `kubectl label node NODE blastproject.org/worker=true`.
+   Each node needs working `/dev/kvm` and node-local storage. Nodes sharing a
+   DaemonSet must use the same KVM device group ID (`stat -c %g /dev/kvm`).
+3. Apply `deploy/kubernetes/kvm-device-plugin.yaml` if your cluster does not
+   already advertise `devices.kubevirt.io/kvm`.
+4. Set the endpoint, pool ID, and resource limits in `daemonset.yaml`. Leave
+   capacity for Kubernetes and other workloads. Tainting nodes is optional.
+5. Render the worker configuration with its image and KVM group:
 
    ```sh
-   kubectl label node NODE blastproject.org/worker=true
-   kubectl taint node NODE blastproject.org/worker=true:NoSchedule
-   ```
-
-5. Replace the control-plane endpoint, pool id, resources, and lifecycle
-   values. The BLAST limits must leave capacity for Kubernetes and the host.
-6. Create the pool join secret and apply the manifest:
-
-   ```sh
+   deploy/kubernetes/render.sh YOUR_IMAGE KVM_GROUP_ID > /tmp/blast-worker.json
+   kubectl create namespace blast-system
    kubectl -n blast-system create secret generic blast-pool \
      --from-literal=join-key='...' \
      --from-literal=local-api-token='...'
-   kubectl apply -f deploy/kubernetes/daemonset.yaml
+   kubectl apply -f /tmp/blast-worker.json
    ```
+
+The renderer grants the worker the node device group without making it root.
+The init container prepares the private data directory. Do not share that
+node-local directory between machines.
 
 The host machine ID is mounted read-only so a restarted pod rejoins as the same
 worker. A fresh incarnation fences the stopped process. The control plane
@@ -48,12 +45,9 @@ override before maintenance. Before draining a node, confirm its VMs have
 durable snapshots or explicitly run `blast leave`; deleting a node also
 deletes its local warm state.
 
-`tests/k3s-daemonset.sh` exercises the pod boundary on a real single-node k3s
-cluster. It renders this manifest through `tests/kubernetes`, builds and imports
-a content-addressed local worker image, and checks the non-root identity,
-disabled service-account token, read-only machine identity, and resource
-settings on the resulting pod. Its overlay makes the worker privileged only to
-grant `/dev/kvm` through a raw hostPath without installing a device plugin. It
-uses a deterministic fake hypervisor so it can test orchestration without
-downloading a guest image; it does not qualify SmolVM, the KVM device plugin, or
-a production worker image.
+`tests/k3s-daemonset.sh` checks TLS membership, tunnel readiness, pod restart,
+and snapshot restoration with a deterministic hypervisor. It uses the KVM
+plugin without privileged worker containers. `tests/kubernetes-real.sh IMAGE`
+uses the production image and a real SmolVM to check commands, sync, fork
+isolation, cancellation, and restoration after pod replacement. Set
+`KVM_GROUP_ID` to the node device group before running it.

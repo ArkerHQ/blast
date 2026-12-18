@@ -152,6 +152,7 @@ fn finish_router(
         router = router.layer(middleware::from_fn_with_state(token, require_token));
     }
     router
+        .route("/health/ready", get(handlers::get_ready))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             error::envelope,

@@ -16,6 +16,15 @@ jobs:
       - name: No vendor names in tracked files
         run: ./scripts/check-neutral-names.sh
 
+  worker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build deployable Linux worker image
+        run: docker build -f deploy/kubernetes/Dockerfile -t blast-worker:ci .
+      - name: Check image entrypoint
+        run: docker run --rm --read-only blast-worker:ci --help
+
   rust:
     runs-on: ubuntu-latest
     steps:
