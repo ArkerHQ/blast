@@ -101,6 +101,11 @@ export default function ApiForkPage({ highlighted }: { highlighted: string[] }) 
             Refused when forking from a source VM, which has no registry to
             authenticate against.
           </Field>
+          <Field name="command" type="String">
+            A command to start on the new VM once it is forked, as a
+            background run on its default session. The response is the VM;
+            list the run with <code>GET /v1/vms/{"{id}"}/runs</code>.
+          </Field>
           <Field name="queueing_timeout" type="Int">
             Seconds to wait for room in the pool; defaults to{" "}
             <code>admission_queue_secs</code> under <code>[resources]</code>.

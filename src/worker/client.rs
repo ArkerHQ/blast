@@ -487,6 +487,9 @@ fn encode_activity(activity: &Activity) -> Vec<u8> {
     if let Some(run_id) = &activity.run_id {
         attributes.push(string("run_id", run_id));
     }
+    if let Some(source_vm_id) = &activity.source_vm_id {
+        attributes.push(string("source_vm_id", source_vm_id));
+    }
     if let Some(exit_code) = activity.exit_code {
         attributes.push(string("exit_code", &exit_code.to_string()));
     }
@@ -574,6 +577,7 @@ mod tests {
     fn an_activity_says_how_long_it_took() {
         let attribute = |action: &str, key: &str| {
             let mut activity = Activity::operation(action, "completed", None);
+            activity.source_vm_id = (action == "fork").then(|| "vm-source".to_owned());
             activity.requested_at_ms = Some(1_000);
             activity.started_at_ms = Some(1_200);
             activity.completed_at_ms = Some(4_200);
@@ -595,6 +599,11 @@ mod tests {
         assert_eq!(attribute("run", "vm_exec_ms").as_deref(), Some("3000"));
         assert_eq!(attribute("fork", "duration_ms").as_deref(), Some("3200"));
         assert_eq!(attribute("fork", "vm_exec_ms"), None);
+        assert_eq!(
+            attribute("fork", "source_vm_id").as_deref(),
+            Some("vm-source")
+        );
+        assert_eq!(attribute("run", "source_vm_id"), None);
     }
 
     #[test]
