@@ -399,6 +399,8 @@ pub async fn before_fork(
         }
         None => match inherited {
             Some(held) => held,
+            // The authenticated empty record distinguishes no rules from lost state.
+            None if s.networks.encrypted() => VmNetwork::default(),
             None => return Ok(()),
         },
     };

@@ -138,6 +138,9 @@ def toml_string(value):
 
 
 def write_config(path, *, port, data_dir, control_plane, resources=True):
+    key = path.with_suffix(".key")
+    key.write_text("ab" * 32)
+    key.chmod(0o600)
     limits = """
 [resources]
 vcpu = 1
@@ -153,6 +156,7 @@ token = "unused"
 cli_binary = {toml_string(sys.executable)}
 {limits}
 [worker]
+network_key_file = {toml_string(key.resolve())}
 control_plane_endpoint = "http://127.0.0.1:{control_plane}"
 api_key = "test"
 pool_id = "00000000-0000-0000-0000-000000000001"

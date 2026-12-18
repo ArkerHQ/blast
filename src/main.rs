@@ -180,6 +180,12 @@ async fn restore_state(state: &AppState) -> Result<()> {
             .await
             .map_err(|error| anyhow::anyhow!("restore owned VM: {error:?}"))?;
         if let Some(record) = restored {
+            if state.networks.encrypted() && state.networks.get(&record.vm_id).await.is_none() {
+                anyhow::bail!("missing local network for owned VM {}", record.vm_id);
+            }
+            state
+                .networks
+                .check_snapshot(&state.snapshots.snap_dir(&record.vm_id), &record.vm_id)?;
             state.store.insert(record).await;
         }
     }
@@ -257,7 +263,7 @@ async fn build_state(
     let (backend, snapshots, egress) = backend_and_snapshots(cfg, remote.is_some()).await?;
     let (egress, decider) = egress.unzip();
     let mut state = AppState {
-        networks: network::Networks::durable(&cfg.data_dir)?,
+        networks: network::Networks::configured(&cfg.data_dir, &cfg.worker)?,
         egress,
         resolver: network::decider::Resolver::default(),
         store: Store::durable(&cfg.data_dir, backend.vm_memory_overhead_mib())?,

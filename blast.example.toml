@@ -32,6 +32,10 @@ binary = "smolvm"     # memory snapshotting (fork/snapshot/restore) via fork_sna
 # token = "change-me"
 
 [worker]
+# Required when connected. Use the same private file contents on every host in
+# this pool. See NETWORK-ENCRYPTION.md for the key format and upgrade procedure.
+network_key_file = "/run/secrets/blast-network.key"
+# migrate_plaintext_network = false
 # Set these fields to join a remote pool. Without them, BLAST uses its embedded
 # local control plane.
 control_plane_endpoint = "https://control-plane.example.com"   # the pool's regional endpoint

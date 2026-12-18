@@ -92,6 +92,11 @@ pub struct WorkerConfig {
     /// The pool's join key (scope `pool:<uuid>:join`).
     pub api_key: Option<String>,
     pub pool_id: Option<String>,
+    /// A private pool-wide network encryption key, outside worker storage.
+    pub network_key_file: Option<PathBuf>,
+    /// Temporarily accept and seal legacy network documents.
+    #[serde(default)]
+    pub migrate_plaintext_network: bool,
     /// Optional compatibility suffix (for example a required CPU baseline).
     /// BLAST always prefixes it with snapshot ABI, backend, host OS and ISA.
     pub platform: Option<String>,
@@ -115,6 +120,8 @@ impl Default for WorkerConfig {
             control_plane_endpoint: None,
             api_key: None,
             pool_id: None,
+            network_key_file: None,
+            migrate_plaintext_network: false,
             platform: None,
             drain_timeout_secs: default_drain_timeout_secs(),
             storage_dir: None,

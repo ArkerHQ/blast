@@ -1080,6 +1080,10 @@ pub async fn commit_claim(
     let record = record_from_manifest(&s, manifest)
         .await?
         .ok_or_else(|| ApiError::unavailable("claimed VM has no snapshot"))?;
+    s.networks
+        .restore_portable(&s.snapshots.snap_dir(&vm_id), &vm_id)
+        .await
+        .map_err(|error| ApiError::unavailable(format!("restore claimed VM network: {error}")))?;
     s.store.insert(record.clone()).await;
     let portable = s
         .snapshots
@@ -1095,10 +1099,6 @@ pub async fn commit_claim(
                 ApiError::unavailable(format!("restore claimed VM state: {error:#}"))
             })?;
     }
-    s.networks
-        .restore_portable(&s.snapshots.snap_dir(&vm_id), &vm_id)
-        .await
-        .map_err(|error| ApiError::unavailable(format!("restore claimed VM network: {error}")))?;
     persist_vm_record(&s.records, &record)?;
     Ok(StatusCode::NO_CONTENT)
 }
