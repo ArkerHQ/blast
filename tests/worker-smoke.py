@@ -44,6 +44,10 @@ try:
         "resources": {"vcpu": 1, "memory_mib": 512, "disk_mib": 2048},
     })["vm_id"]
     vms.append(vm)
+    rules = {"private": {"type": "inbound", "priority": 1, "action": "deny"}}
+    secret = {"test": "snapshot-policy-test"}
+    written_network = call("PUT", f"/v1/vms/{vm}/network", {"rules": rules, "secrets": secret})
+    rules = written_network["rules"]
     assert run(vm, "printf parent > /tmp/blast-persist; printf ready") == "ready"
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(lambda i: run(vm, f"printf task-{i}"), range(4)))
@@ -57,6 +61,8 @@ try:
     assert run(vm, "cat /tmp/blast-sync") == content.decode()
     child = call("POST", "/v1/fork", {"source_vm_id": vm})["vm_id"]
     vms.append(child)
+    inherited = call("GET", f"/v1/vms/{child}/network")
+    assert inherited["rules"] == rules and inherited["secrets"] == secret, inherited
     assert run(child, "cat /tmp/blast-persist") == "parent"
     run(vm, "printf changed > /tmp/blast-persist")
     assert run(child, "cat /tmp/blast-persist") == "parent"
@@ -64,6 +70,9 @@ try:
         subprocess.run(sys.argv[2:], check=True, timeout=240)
         assert run(vm, "cat /tmp/blast-persist") == "changed"
         assert run(child, "cat /tmp/blast-persist") == "parent"
+        for restored in (vm, child):
+            policy = call("GET", f"/v1/vms/{restored}/network")
+            assert policy["rules"] == rules and policy["secrets"] == secret, policy
     background = call("POST", f"/v1/vms/{vm}/runs", {
         "command": "sleep 120", "background": True,
     }, expected=202)

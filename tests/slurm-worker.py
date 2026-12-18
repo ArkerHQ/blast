@@ -84,8 +84,12 @@ try:
                 if time.monotonic() > deadline:
                     raise AssertionError((root / "standalone.log").read_text())
                 time.sleep(.2)
-        subprocess.run([sys.executable, str(repo / "tests/worker-smoke.py"),
-                        f"http://127.0.0.1:{port}"], check=True)
+        try:
+            subprocess.run([sys.executable, str(repo / "tests/worker-smoke.py"),
+                            f"http://127.0.0.1:{port}"], check=True)
+        except subprocess.CalledProcessError:
+            print((root / "standalone.log").read_text(), file=sys.stderr)
+            raise
         print("Slurm real VM test passed: allocation bounds, tunnel, commands, sync, fork, cancellation, graceful leave")
 finally:
     if job:
