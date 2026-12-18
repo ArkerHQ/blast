@@ -27,6 +27,7 @@ data:
     [worker]
     control_plane_endpoint = "https://control-plane.example.com"
     pool_id = "00000000-0000-0000-0000-000000000000"
+    network_key_file = "/run/blast-network/key"
     drain_timeout_secs = 600
 
     [resources]
@@ -78,6 +79,27 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # BLAST reads its network key only from a private file of its own
+        # user, and a mounted Secret is group-readable: copy it to memory.
+        - name: network-key
+          image: ghcr.io/example/blast-smolvm:replace-with-an-immutable-digest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - umask 0377 && cat /secret/network-key > /run/blast-network/key
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: network-key-secret
+              mountPath: /secret
+              readOnly: true
+            - name: network-key
+              mountPath: /run/blast-network
       containers:
         - name: blast
           image: ghcr.io/example/blast-smolvm:replace-with-an-immutable-digest
@@ -123,6 +145,9 @@ spec:
             - name: config
               mountPath: /etc/blast
               readOnly: true
+            - name: network-key
+              mountPath: /run/blast-network
+              readOnly: true
             - name: data
               mountPath: /var/lib/blast
             - name: machine-id
@@ -132,6 +157,14 @@ spec:
         - name: config
           configMap:
             name: blast
+        - name: network-key-secret
+          secret:
+            secretName: blast-network-key
+            defaultMode: 0440
+        - name: network-key
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         - name: data
           hostPath:
             path: /var/lib/blast
