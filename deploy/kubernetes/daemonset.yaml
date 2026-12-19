@@ -64,7 +64,7 @@ spec:
     spec:
       serviceAccountName: blast
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 900
+      terminationGracePeriodSeconds: 1500
       nodeSelector:
         blastproject.org/worker: "true"
       tolerations:
@@ -100,6 +100,21 @@ spec:
               readOnly: true
             - name: network-key
               mountPath: /run/blast-network
+        - name: prepare-data
+          image: ghcr.io/example/blast-smolvm:replace-with-an-immutable-digest
+          command: [/bin/sh, -ec, "chown 65532:65532 /var/lib/blast && chmod 0700 /var/lib/blast"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: [CHOWN, FOWNER]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/blast
       containers:
         - name: blast
           image: ghcr.io/example/blast-smolvm:replace-with-an-immutable-digest
@@ -123,15 +138,17 @@ spec:
           readinessProbe:
             exec:
               command:
-                - /bin/sh
-                - -c
-                - test /var/lib/blast/worker_incarnation -nt /proc/1
+                - /usr/local/bin/blast
+                - --config
+                - /etc/blast/blast.toml
+                - health
+                - --ready
             periodSeconds: 5
             failureThreshold: 3
           resources:
             requests:
               cpu: "8"
-              memory: 14Gi
+              memory: 16Gi
             limits:
               cpu: "8"
               memory: 16Gi
@@ -142,6 +159,8 @@ spec:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
           volumeMounts:
+            - name: temporary
+              mountPath: /tmp
             - name: config
               mountPath: /etc/blast
               readOnly: true
@@ -154,6 +173,9 @@ spec:
               mountPath: /etc/machine-id
               readOnly: true
       volumes:
+        - name: temporary
+          emptyDir:
+            sizeLimit: 1Gi
         - name: config
           configMap:
             name: blast
@@ -168,7 +190,7 @@ spec:
         - name: data
           hostPath:
             path: /var/lib/blast
-            type: Directory
+            type: DirectoryOrCreate
         - name: machine-id
           hostPath:
             path: /etc/machine-id

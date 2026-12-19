@@ -9,10 +9,11 @@ spec:
       terminationGracePeriodSeconds: 30
       nodeSelector: null
       tolerations: null
-      securityContext:
-        seccompProfile: null
       initContainers:
         - name: network-key
+          image: blast-k3s-e2e:IMAGE
+          imagePullPolicy: Never
+        - name: prepare-data
           image: blast-k3s-e2e:IMAGE
           imagePullPolicy: Never
       containers:
@@ -22,25 +23,12 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 2Gi
             limits:
-              cpu: "1"
-              memory: 512Mi
-              devices.kubevirt.io/kvm: null
-          securityContext:
-            privileged: true
-            allowPrivilegeEscalation: null
-            capabilities: null
-            readOnlyRootFilesystem: false
-          volumeMounts:
-            - name: kvm
-              mountPath: /dev/kvm
+              cpu: "2"
+              memory: 2Gi
       volumes:
         - name: data
           hostPath:
             path: /var/lib/blast-k3s-e2e
             type: Directory
-        - name: kvm
-          hostPath:
-            path: /dev/kvm
-            type: CharDevice

@@ -443,6 +443,12 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
             "GPUs are not supported",
         ));
     }
+    if non_empty(&req.resources_autoscaling) {
+        return Err(ApiError::unsupported(
+            None,
+            "VM resource autoscaling is not supported",
+        ));
+    }
     if req
         .layers
         .as_ref()
@@ -1330,6 +1336,14 @@ pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle
                 }
             }
         }
+    }
+}
+
+pub async fn get_ready(State(s): State<AppState>) -> StatusCode {
+    if !s.draining.load(Ordering::SeqCst) && s.control_plane.is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 

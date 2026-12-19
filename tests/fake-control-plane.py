@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 import json
+import base64
+import hashlib
+import os
+import ssl
+import socket
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     generation = 0
 
     def log_message(self, format, *args):
@@ -18,6 +24,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def do_GET(self):
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            self.reply(404)
+            return
+        key = self.headers["Sec-WebSocket-Key"]
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+        ).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.send_header("Sec-WebSocket-Protocol", "worker-tunnel.v1")
+        self.end_headers()
+        self.connection.settimeout(5)
+        try:
+            while True:
+                try:
+                    if not self.connection.recv(4096):
+                        return
+                except socket.timeout:
+                    self.connection.sendall(b"\x89\x00")
+        except OSError:
+            pass
+
     def do_PUT(self):
         size = int(self.headers.get("content-length", "0"))
         body = json.loads(self.rfile.read(size) or b"{}")
@@ -28,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
                 "heartbeat_interval_ms": 1000,
                 "membership_lease_ms": 10000,
                 "desired_state": "active",
-                "tunnel_url": "ws://blast-control-plane:8080/unavailable",
+                "tunnel_url": "wss://blast-control-plane:8080/tunnel",
                 "storage": {
                     "bucket": "unused",
                     "region": "us-east-1",
@@ -66,4 +97,9 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_PUT
 
 
-ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.minimum_version = ssl.TLSVersion.TLSv1_2
+context.load_cert_chain(os.environ["TLS_CERT"], os.environ["TLS_KEY"])
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()

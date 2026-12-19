@@ -72,6 +72,12 @@ impl VmBackend for SlowBackend {
             out.ended = crate::backend::Ended::Exited(0);
             return Ok(out);
         }
+        // Installing the supervisor's static reader is separate from a user run.
+        if exec.command.starts_with("test -x ") {
+            let mut out = RunOutput::cancelled();
+            out.ended = crate::backend::Ended::Exited(0);
+            return Ok(out);
+        }
         // An image VM's working directory, asked for once it boots.
         if exec.command.contains("pwd") {
             let mut out = RunOutput::cancelled();
@@ -687,6 +693,38 @@ async fn a_fork_its_caller_stopped_waiting_for_still_makes_its_vm() {
     tokio::time::timeout(Duration::from_secs(10), started)
         .await
         .expect("the abandoned fork's VM never started");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_refuses_resource_autoscaling_before_creating_a_vm() {
+    use tower::ServiceExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let request = axum::http::Request::post("/v1/fork")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "image": "ubuntu:24.04",
+                "resources_autoscaling": {"vcpu": {"min": 1, "max": 2}}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = super::router(s.clone(), None)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "unsupported_operation", "{error}");
+    assert!(s.store.all().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
