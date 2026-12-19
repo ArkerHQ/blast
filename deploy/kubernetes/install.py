@@ -76,9 +76,11 @@ def main():
         parser.error("network key differs from the installed key. Use the existing pool key")
     old_token = existing.get("blast-pool", {}).get("local-api-token")
     token = base64.b64decode(old_token) if old_token else secrets.token_hex(32).encode()
+    rollout_timeout = 300
     for item in manifest["items"]:
         if item["kind"] == "DaemonSet":
             item["spec"]["template"]["metadata"]["annotations"]["blastproject.org/join-key-sha256"] = hashlib.sha256(join_key).hexdigest()
+            rollout_timeout = len(nodes) * (item["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] + 300)
     apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "blast-system"}})
     apply(secret("blast-pool", {"join-key": join_key, "local-api-token": token}))
     if not old_key:
@@ -88,7 +90,7 @@ def main():
         print(kubectl("apply", "-f", str(repo / "kvm-device-plugin.yaml")), end="")
     apply(manifest)
     try:
-        subprocess.run(["kubectl", "-n", "blast-system", "rollout", "status", "daemonset/blast", "--timeout=300s"], check=True)
+        subprocess.run(["kubectl", "-n", "blast-system", "rollout", "status", "daemonset/blast", f"--timeout={rollout_timeout}s"], check=True)
     except subprocess.CalledProcessError:
         subprocess.run(["kubectl", "-n", "blast-system", "get", "pods", "-o", "wide"])
         subprocess.run(["kubectl", "-n", "blast-system", "get", "events", "--sort-by=.metadata.creationTimestamp"])

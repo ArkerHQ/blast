@@ -64,7 +64,7 @@ spec:
     spec:
       serviceAccountName: blast
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 900
+      terminationGracePeriodSeconds: 1500
       nodeSelector:
         blastproject.org/worker: "true"
       tolerations:

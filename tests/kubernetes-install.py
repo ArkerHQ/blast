@@ -55,6 +55,7 @@ suspend_ttl_secs = 3600
     token = pool_token()
     initial = json.loads(kubectl("get", "pods", "-l", "app.kubernetes.io/name=blast", "-o", "json"))["items"][0]
     container = initial["spec"]["containers"][0]
+    assert initial["spec"]["terminationGracePeriodSeconds"] == 1500
     assert container["resources"]["limits"]["memory"] == "3584Mi", container["resources"]
     # An unrelated empty Secret must not affect installation.
     subprocess.run(["kubectl", "-n", "blast-system", "create", "secret", "generic", "unrelated-empty"], check=True)

@@ -16,6 +16,12 @@ if settings is not None:
     for field in ("vcpu", "memory_mib", "disk_mib"):
         if type(resources.get(field)) is not int or resources[field] <= 0:
             sys.exit(f"config requires a positive resources.{field}")
+    port = settings.get("port", 7240)
+    drain = settings.get("worker", {}).get("drain_timeout_secs", 600)
+    if type(port) is not int or not 1 <= port <= 65535:
+        sys.exit("config port must be between 1 and 65535")
+    if type(drain) is not int or drain < 0:
+        sys.exit("worker.drain_timeout_secs must be a nonnegative integer")
 
 raw = sys.stdin.read()
 objects = []
@@ -43,9 +49,7 @@ for item in objects:
             memory = f'{resources["memory_mib"] + 512}Mi'
             for bound in ("requests", "limits"):
                 container["resources"][bound].update(cpu=str(resources["vcpu"]), memory=memory)
-            port = settings.get("port", 7240)
             container["ports"][0]["containerPort"] = port
-            # Keep Kubernetes' termination window longer than a configured drain.
-            drain = settings.get("worker", {}).get("drain_timeout_secs", 600)
-            spec["terminationGracePeriodSeconds"] = max(900, drain + 300)
+            # Hand-back waits for active work, then waits again for its snapshots.
+            spec["terminationGracePeriodSeconds"] = max(300, 2 * drain + 300)
 json.dump({"apiVersion": "v1", "kind": "List", "items": objects}, sys.stdout)
