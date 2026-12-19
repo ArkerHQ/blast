@@ -9,8 +9,13 @@ as a standalone host, including its pool join key and HTTPS endpoint.
 sbatch --cpus-per-task=8 --mem=16G deploy/slurm/worker.sbatch /absolute/path/to/blast.toml
 ```
 
+Use `--array=0-3` on the same command to request four workers. Tasks wait for
+node allocations and join as those allocations start.
+
 The script advertises the allocated CPUs and memory minus 512 MiB for the daemon.
+It reserves one node per worker so array tasks cannot collide on the local API
+port. Size the CPU and memory request for the node capacity you want to serve.
 Use the site's KVM GRES request if device cgroups require one. Each job gets a
 private scratch directory and worker identity. The time-limit warning initiates
 `blast leave` before Slurm kills the allocation. Configure preemption with enough
-warning to finish the drain; a hard kill cannot guarantee snapshot persistence.
+warning to finish the drain. A hard kill cannot guarantee snapshot persistence.

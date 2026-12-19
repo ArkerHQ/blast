@@ -696,6 +696,38 @@ async fn a_fork_its_caller_stopped_waiting_for_still_makes_its_vm() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_refuses_resource_autoscaling_before_creating_a_vm() {
+    use tower::ServiceExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let request = axum::http::Request::post("/v1/fork")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "image": "ubuntu:24.04",
+                "resources_autoscaling": {"vcpu": {"min": 1, "max": 2}}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = super::router(s.clone(), None)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "unsupported_operation", "{error}");
+    assert!(s.store.all().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_starts_its_command_once_as_a_background_run() {
     use tower::ServiceExt;
 

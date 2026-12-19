@@ -2,6 +2,7 @@
 #SBATCH --job-name=blast
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
+#SBATCH --exclusive
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=16G
 #SBATCH --time=01:00:00

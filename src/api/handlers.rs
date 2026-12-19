@@ -443,6 +443,12 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
             "GPUs are not supported",
         ));
     }
+    if non_empty(&req.resources_autoscaling) {
+        return Err(ApiError::unsupported(
+            None,
+            "VM resource autoscaling is not supported",
+        ));
+    }
     if req
         .layers
         .as_ref()

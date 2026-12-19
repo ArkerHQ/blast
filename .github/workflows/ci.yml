@@ -80,3 +80,9 @@ jobs:
       - name: Run connected-worker process test on Unix
         if: runner.os != 'Windows'
         run: python3 tests/membership-fence.py target/debug/blast
+      - name: Test worker scale-out and scale-in
+        if: runner.os != 'Windows'
+        run: python3 tests/worker-scaling.py target/debug/blast
+      - name: Test worker scale-out and scale-in on Windows
+        if: runner.os == 'Windows'
+        run: python tests/worker-scaling.py target/debug/blast.exe
