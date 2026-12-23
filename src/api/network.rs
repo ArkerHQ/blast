@@ -51,7 +51,7 @@ pub async fn put_network(
         })
         .transpose()?;
     let written = write_network(&s, &vm_id, expected, |held| {
-        Change::whole()
+        Change::replacing_rules()
             .check_secrets(&held.network, &network)
             .map_err(policy_refusal)?;
         Ok(network)

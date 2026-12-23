@@ -380,8 +380,8 @@ pub fn expand(text: &str, mut value: impl FnMut(&str) -> Option<String>) -> Stri
 
 /// A change to a VM's policy, as the API's `PolicyUpdate`: each rule or
 /// secret it names is written, or removed when null, and the rest are kept.
-/// The deprecated ordered list, and a `PolicyWriteRequest`, replace the
-/// whole policy instead.
+/// The deprecated ordered list, and a `PolicyWriteRequest`, replace every rule
+/// instead.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Change {
     rules: BTreeMap<String, Option<PolicyRule>>,
@@ -421,12 +421,12 @@ impl Change {
         Ok(change)
     }
 
-    /// Reads an API `PolicyWriteRequest`: a whole policy, as an ordered list.
+    /// Reads an API `PolicyWriteRequest`: every rule, as an ordered list.
     pub fn parse_replacement(value: &Value) -> Result<Self> {
         let fields = value
             .as_object()
             .ok_or_else(|| invalid("the policy must be an object"))?;
-        let mut change = Self::whole();
+        let mut change = Self::replacing_rules();
         for (name, field) in fields {
             match name.as_str() {
                 "policies" => change.replace_with(field)?,
@@ -466,8 +466,8 @@ impl Change {
         Ok(())
     }
 
-    /// The change that writes a whole policy, whatever the one before held.
-    pub fn whole() -> Self {
+    /// A change that replaces every rule.
+    pub fn replacing_rules() -> Self {
         Self {
             replacing: true,
             ..Self::default()
@@ -480,7 +480,6 @@ impl Change {
         let mut changed = network.clone();
         if self.replacing {
             changed.rules.clear();
-            changed.secrets.clear();
         }
         merge(&mut changed.rules, &self.rules);
         merge(&mut changed.secrets, &self.secrets);
@@ -755,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ordered_list_replaces_the_policy_ranked_by_position() {
+    fn the_ordered_list_replaces_the_rules_ranked_by_position() {
         let current = written(&json!({"secrets": {"S": "s"}})).unwrap();
 
         let replaced = Change::parse_replacement(&json!({"policies": [
@@ -769,7 +768,7 @@ mod tests {
         assert_eq!(replaced.rules["rule-0"].priority, 200);
         assert!(replaced.rules["rule-0"].owner_only());
         assert_eq!(replaced.rules["rule-1"].priority, 100);
-        assert!(replaced.secrets.is_empty());
+        assert_eq!(replaced.secrets, current.secrets);
     }
 
     #[test]
@@ -797,10 +796,11 @@ mod tests {
                 change(json!({"rules": {"r": rule}, "secrets": {"S": "s"}}), &empty).unwrap();
             assert_eq!(refused(json!({"secrets": {"S": null}}), &held), message);
             assert_eq!(
-                refused(json!({"policies": [rule]}), &held),
+                refused(json!({"policies": [rule]}), &empty),
                 message.replace("`r`", "`rule-0`")
             );
             for passes in [
+                json!({"policies": [rule]}),
                 json!({"secrets": {"S": "new"}}),
                 json!({"rules": {"r": null}, "secrets": {"S": null}}),
             ] {
