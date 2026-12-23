@@ -1,22 +1,18 @@
 # BLAST's build of SmolVM
 
-BLAST runs on SmolVM 1.37.7 with the patches here:
+BLAST runs on SmolVM 1.42.0 with the patch here:
 
-- `port-forward-on-virtio-net.patch`: `mediated_egress = true` runs every
-  machine on SmolVM's virtio-net backend, which SmolVM 1.37.7 starts without the
-  port forwarder BLAST relays requests to a VM's ports through, so servers on
-  the guest's loopback become unreachable. The patch gives every machine its
-  forwarder socket; it is not yet in a SmolVM release.
-- `read-deletions-in-one-snapshot.patch`: in SmolVM 1.37.7, deleting one machine
-  could fail another machine's start or exec with "vm not found", naming the
-  deleted one. SmolVM fixed it in 1.40.8 (smol-machines/smolvm#2644).
+- `restore-rootfs-from-its-tar.patch`: SmolVM refuses to start a VM that was
+  saved on a host whose SmolVM release differs, with "the rootfs at ... has
+  digest ..., not ...". So a worker whose SmolVM is upgraded could start none of
+  the VMs it had saved. No SmolVM release has the fix yet.
 
-Until a SmolVM release BLAST runs on carries both, build `smolvm-bin` with them
-and put it in place of the release's:
+Until a SmolVM release BLAST runs on carries it, build `smolvm-bin` with it and
+put it in place of the release's:
 
 ```bash
 git clone https://github.com/smol-machines/smolvm && cd smolvm
-git checkout v1.37.7 && git apply ../*.patch
+git checkout v1.42.0 && git apply ../*.patch
 cargo build --release --bin smolvm
 sudo install target/release/smolvm /opt/smolvm/smolvm-bin
 ```
