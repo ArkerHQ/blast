@@ -1125,3 +1125,34 @@ async fn a_fork_is_recorded_with_what_it_was_forked_from() {
         "{events}"
     );
 }
+
+#[tokio::test]
+async fn a_session_refuses_a_variable_no_run_could_start_with() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::default());
+    let vm_id = add_source(&s, None).await;
+    let open = |env: serde_json::Value| {
+        super::runs::post_session(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+            axum::Json(serde_json::from_value(serde_json::json!({ "env": env })).unwrap()),
+        )
+    };
+
+    for env in [
+        serde_json::json!({"A": "x\0y"}),
+        serde_json::json!({"A\0B": "x"}),
+    ] {
+        let refused = open(env.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{env}"
+        );
+    }
+    assert_eq!(
+        s.store.get(&vm_id).await.unwrap().client_sessions().count(),
+        0
+    );
+    assert!(open(serde_json::json!({"A-B": "x"})).await.is_ok());
+}

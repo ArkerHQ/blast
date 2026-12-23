@@ -426,10 +426,7 @@ impl Change {
         let fields = value
             .as_object()
             .ok_or_else(|| invalid("the policy must be an object"))?;
-        let mut change = Self {
-            replacing: true,
-            ..Self::default()
-        };
+        let mut change = Self::whole();
         for (name, field) in fields {
             match name.as_str() {
                 "policies" => change.replace_with(field)?,
@@ -469,8 +466,17 @@ impl Change {
         Ok(())
     }
 
-    /// `network` with this change written over its rules and secrets.
-    pub fn apply(&self, network: &Network) -> Network {
+    /// The change that writes a whole policy, whatever the one before held.
+    pub fn whole() -> Self {
+        Self {
+            replacing: true,
+            ..Self::default()
+        }
+    }
+
+    /// `network` with this change written over its rules and secrets, or why
+    /// the secrets its rules name refuse it.
+    pub fn apply(&self, network: &Network) -> Result<Network> {
         let mut changed = network.clone();
         if self.replacing {
             changed.rules.clear();
@@ -478,8 +484,54 @@ impl Change {
         }
         merge(&mut changed.rules, &self.rules);
         merge(&mut changed.secrets, &self.secrets);
-        changed
+        self.check_secrets(network, &changed)?;
+        Ok(changed)
     }
+
+    /// Refuses `changed`, this change written over `held`, when a rule names a
+    /// secret it does not have. A rule held before the check stays as it is:
+    /// a write to anything else passes, and so does its rewrite sent again as
+    /// held, under its id or anywhere in a list, which renumbers every rule.
+    pub fn check_secrets(&self, held: &Network, changed: &Network) -> Result<()> {
+        for (id, rule) in &changed.rules {
+            let written = self.replacing || self.rules.contains_key(id);
+            let missing = |values: Vec<&String>, refused: &dyn Fn(&String) -> bool| {
+                (values.into_iter().flat_map(|value| secret_names(value)))
+                    .find(|name| !changed.secrets.contains_key(name) && refused(name))
+            };
+            let matched = rule.criteria().headers.values().flatten().collect();
+            if let Some(name) = missing(matched, &|name| written || self.secrets.contains_key(name))
+            {
+                return Err(invalid(format!(
+                    "rule `{id}`: secret `{name}` is not in the VM's `secrets`; a match or token \
+                     can only use a secret the policy holds"
+                )));
+            }
+            let resent = held.rules.iter().any(|(held_id, stored)| {
+                stored.rewrite() == rule.rewrite() && (self.replacing || held_id == id)
+            });
+            let set = rule.rewrite().map(|rewrite| rewrite.headers.values());
+            if let Some(name) = missing(set.into_iter().flatten().collect(), &|name| {
+                (written && !resent) || held.secrets.contains_key(name)
+            }) {
+                return Err(invalid(format!(
+                    "rule `{id}`: secret `{name}` is not in the VM's `secrets`; a rewrite or gate \
+                     would send `${{secret:{name}}}` as written"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The secrets `text` names with `${secret:NAME}`.
+fn secret_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    expand(text, |token| {
+        names.extend(token.strip_prefix("secret:").map(str::to_owned));
+        None
+    });
+    names
 }
 
 fn merge<V: Clone>(map: &mut BTreeMap<String, V>, changes: &BTreeMap<String, Option<V>>) {
@@ -601,7 +653,7 @@ mod tests {
     use super::*;
 
     fn written(change: &Value) -> Result<Network> {
-        let network = Change::parse(change)?.apply(&Network::default());
+        let network = Change::parse(change)?.apply(&Network::default())?;
         super::super::spec::validate(&network)?;
         Ok(network)
     }
@@ -695,7 +747,8 @@ mod tests {
             "secrets": {"S": null, "T": "t"},
         }))
         .unwrap()
-        .apply(&current);
+        .apply(&current)
+        .unwrap();
 
         assert_eq!(changed.rules.keys().collect::<Vec<_>>(), ["b"]);
         assert_eq!(changed.secrets.keys().collect::<Vec<_>>(), ["T"]);
@@ -710,12 +763,76 @@ mod tests {
             {"type": "outbound", "action": "deny"},
         ]}))
         .unwrap()
-        .apply(&current);
+        .apply(&current)
+        .unwrap();
 
         assert_eq!(replaced.rules["rule-0"].priority, 200);
         assert!(replaced.rules["rule-0"].owner_only());
         assert_eq!(replaced.rules["rule-1"].priority, 100);
         assert!(replaced.secrets.is_empty());
+    }
+
+    #[test]
+    fn a_rule_may_not_name_a_secret_the_policy_lacks() {
+        let rewrite = |value: &str, priority: u32| {
+            json!({"type": "outbound", "priority": priority, "match": {"hosts": ["a.com"]},
+                "action": {"rewrite": {"headers": {"x": value}}}})
+        };
+        let matched = json!({"type": "outbound", "priority": 1,
+            "match": {"hosts": ["a.com"], "headers": {"x": ["${secret:S}"]}}, "action": "deny"});
+        let change = |body: Value, held: &Network| Change::parse(&body).unwrap().apply(held);
+        let refused = |body: Value, held: &Network| match change(body, held) {
+            Err(Refusal::Invalid(message)) => message,
+            other => panic!("not refused: {other:?}"),
+        };
+        let sent = "rule `r`: secret `S` is not in the VM's `secrets`; a rewrite or gate would \
+                    send `${secret:S}` as written";
+        let used = "rule `r`: secret `S` is not in the VM's `secrets`; a match or token can only \
+                    use a secret the policy holds";
+        let empty = Network::default();
+
+        for (rule, message) in [(rewrite("Bearer ${secret:S}", 1), sent), (matched, used)] {
+            assert_eq!(refused(json!({"rules": {"r": rule}}), &empty), message);
+            let held =
+                change(json!({"rules": {"r": rule}, "secrets": {"S": "s"}}), &empty).unwrap();
+            assert_eq!(refused(json!({"secrets": {"S": null}}), &held), message);
+            assert_eq!(
+                refused(json!({"policies": [rule]}), &held),
+                message.replace("`r`", "`rule-0`")
+            );
+            for passes in [
+                json!({"secrets": {"S": "new"}}),
+                json!({"rules": {"r": null}, "secrets": {"S": null}}),
+            ] {
+                assert!(change(passes, &held).is_ok());
+            }
+        }
+
+        // A policy held since before the check, whose rewrite names a secret
+        // it lacks.
+        let mut held = empty.clone();
+        held.rules = change(
+            json!({"rules": {"r": rewrite("${secret:S}", 1)}, "secrets": {"S": "s"}}),
+            &empty,
+        )
+        .unwrap()
+        .rules;
+        for passes in [
+            json!({"rules": {"other": rewrite("plain", 2)}}),
+            json!({"rules": {"r": rewrite("${secret:S}", 3)}}),
+            json!({"secrets": {"S": null, "T": "t"}}),
+            json!({"policies": [rewrite("plain", 1), rewrite("${secret:S}", 1)]}),
+        ] {
+            assert!(change(passes.clone(), &held).is_ok(), "{passes}");
+        }
+        assert_eq!(
+            refused(json!({"rules": {"r": rewrite("a ${secret:S}", 1)}}), &held),
+            sent
+        );
+        assert_eq!(
+            refused(json!({"rules": {"copy": rewrite("${secret:S}", 2)}}), &held),
+            sent.replace("`r`", "`copy`")
+        );
     }
 
     #[test]

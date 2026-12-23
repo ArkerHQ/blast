@@ -679,7 +679,7 @@ async fn fork_with_network(
             req.policy_change.take(),
             req.reading,
         )
-        .await;
+        .await?;
     }
     super::network::before_fork(s, vm_id, source_vm_id, req.network.take()).await?;
     let resolvable = s.networks.rules(vm_id).await.resolvable;

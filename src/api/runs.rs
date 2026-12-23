@@ -91,6 +91,23 @@ fn persist_session(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(format!("persist session: {error}"))
 }
 
+/// Refuses a variable that would fail every run of the session: no process
+/// starts with a NUL in its environment. A run is handed any other name as it
+/// is, so one its shell could not `export` is fine.
+fn check_session_env(env: &HashMap<String, String>) -> Result<(), ApiError> {
+    let refused = env
+        .iter()
+        .filter(|(name, value)| name.contains('\0') || value.contains('\0'))
+        .map(|(name, _)| name)
+        .min();
+    refused.map_or(Ok(()), |name| {
+        Err(ApiError::bad_request_field(
+            &format!("env.{name}"),
+            format!("the session's shell cannot set {name:?}: it contains NUL"),
+        ))
+    })
+}
+
 pub async fn post_session(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
@@ -99,9 +116,11 @@ pub async fn post_session(
     let _mutation = begin_mutation(&s).await?;
     let _vm = lock_vm(&s, &vm_id).await;
     find_vm(&s, &vm_id).await?;
+    let env = req.env.unwrap_or_default();
+    check_session_env(&env)?;
     let session = s
         .store
-        .open_session(&vm_id, None, req.cwd, req.env.unwrap_or_default())
+        .open_session(&vm_id, None, req.cwd, env)
         .await
         .map_err(persist_session)?
         .ok_or_else(vm_not_found)?;

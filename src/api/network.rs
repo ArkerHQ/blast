@@ -50,7 +50,13 @@ pub async fn put_network(
                 .ok_or_else(|| ApiError::bad_request("If-Match must be a revision"))
         })
         .transpose()?;
-    let written = write_network(&s, &vm_id, expected, |_| Ok(network)).await?;
+    let written = write_network(&s, &vm_id, expected, |held| {
+        Change::whole()
+            .check_secrets(&held.network, &network)
+            .map_err(policy_refusal)?;
+        Ok(network)
+    })
+    .await?;
     Ok(Json(written.network))
 }
 
@@ -99,7 +105,7 @@ pub async fn change_policy(
     reading: Option<MatchReading>,
 ) -> Result<VmNetwork, ApiError> {
     write_network(s, vm_id, None, |held| {
-        let mut network = change.apply(&held.network);
+        let mut network = change.apply(&held.network).map_err(policy_refusal)?;
         network.reading = reading.unwrap_or(network.reading);
         Ok(network)
     })
@@ -114,23 +120,26 @@ pub async fn fork_policy_network(
     source_vm_id: Option<&str>,
     change: Option<Change>,
     reading: Option<MatchReading>,
-) -> Option<Network> {
+) -> Result<Option<Network>, ApiError> {
     let held = match source_vm_id {
         Some(source) => s.networks.get(source).await.map(|held| held.network),
         None => None,
     };
     if change.is_none() && (held.is_none() || reading.is_none()) {
-        return None;
+        return Ok(None);
     }
     let held = held.unwrap_or_default();
-    let mut network = change.map_or_else(|| held.clone(), |change| change.apply(&held));
+    let mut network = match change {
+        Some(change) => change.apply(&held).map_err(policy_refusal)?,
+        None => held,
+    };
     network.reading = reading.unwrap_or(network.reading);
-    Some(network)
+    Ok(Some(network))
 }
 
 pub fn policy_refusal(refusal: Refusal) -> ApiError {
     match refusal {
-        Refusal::Invalid(message) => ApiError::bad_request(message),
+        Refusal::Invalid(message) => ApiError::bad_request_field("request", message),
         Refusal::Unsupported(field) => ApiError::unsupported(
             Some("network_policy"),
             format!("Network policy rules that use `{field}` are not available for VMs on BLAST workers"),
