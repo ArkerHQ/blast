@@ -1,5 +1,5 @@
 diff --git a/src/portable_checkpoint.rs b/src/portable_checkpoint.rs
-index a814d802..13bcd046 100644
+index a814d802..e796a384 100644
 --- a/src/portable_checkpoint.rs
 +++ b/src/portable_checkpoint.rs
 @@ -8841,10 +8841,12 @@ fn pin_restore_rootfs_in(
@@ -18,10 +18,10 @@ index a814d802..13bcd046 100644
          } else {
              tracing::warn!(
                  digest,
-@@ -10615,6 +10617,47 @@ mod tests {
+@@ -10613,6 +10615,47 @@ mod tests {
+         );
+     }
  
-     /// An extracted checkpoint with raw storage and overlay disks, ready to install.
-     #[cfg(unix)]
 +    /// An artifact carries its rootfs as a tar, which `create --from` also
 +    /// unpacks beside it without `/tmp`'s sticky bit. The digest counts that
 +    /// bit, so a host with another rootfs must install from the tar.
@@ -63,6 +63,6 @@ index a814d802..13bcd046 100644
 +        assert!(store.installed(&digest).is_some());
 +    }
 +
+     /// An extracted checkpoint with raw storage and overlay disks, ready to install.
+     #[cfg(unix)]
      #[test]
-     fn a_restore_pins_the_rootfs_it_carries_and_keeps_a_copy_only_when_the_host_differs() {
-         let temp = tempfile::tempdir().unwrap();
