@@ -4,6 +4,7 @@
 
 mod host;
 mod path;
+pub mod template;
 
 pub use host::{
     canonical_host, is_any_depth, is_wildcard, readable, spans_a_top_level_domain, written,
