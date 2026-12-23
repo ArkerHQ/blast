@@ -92,8 +92,8 @@ fn persist_session(error: impl std::fmt::Display) -> ApiError {
 }
 
 /// Refuses a variable that would fail every run of the session: no process
-/// starts with a NUL in its environment. A run is handed any other name as it
-/// is, so one its shell could not `export` is fine.
+/// starts with a NUL in its environment. A name its shell cannot hold, such as
+/// `A-B`, is accepted: the shell may leave it out, and the run goes on.
 fn check_session_env(env: &HashMap<String, String>) -> Result<(), ApiError> {
     let refused = env
         .iter()
