@@ -51,9 +51,7 @@ pub async fn put_network(
         })
         .transpose()?;
     let written = write_network(&s, &vm_id, expected, |held| {
-        Change::replacing_rules()
-            .check_secrets(&held.network, &network)
-            .map_err(policy_refusal)?;
+        check_whole(&held.network, &network)?;
         Ok(network)
     })
     .await?;
@@ -110,6 +108,27 @@ pub async fn change_policy(
         Ok(network)
     })
     .await
+}
+
+/// Refuses `network`, written whole over `held`, when one of its rules names a
+/// secret it does not have.
+fn check_whole(held: &Network, network: &Network) -> Result<(), ApiError> {
+    Change::replacing_rules()
+        .check_secrets(held, network)
+        .map_err(policy_refusal)
+}
+
+/// [`check_whole`] for the network a fork brings in place of its source's.
+pub async fn check_fork_network(
+    s: &AppState,
+    source_vm_id: Option<&str>,
+    network: &Network,
+) -> Result<(), ApiError> {
+    let held = match source_vm_id {
+        Some(source) => s.networks.rules(source).await,
+        None => Network::default(),
+    };
+    check_whole(&held, network)
 }
 
 /// The network a fork asks for through the API: its source's, with the

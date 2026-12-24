@@ -672,7 +672,9 @@ async fn fork_with_network(
     resources: &Resources,
 ) -> Result<VmHandle, ApiError> {
     let source_vm_id = source.as_ref().map(|(src, _)| src.vm_id.as_str());
-    if req.network.is_none() {
+    if let Some(network) = &req.network {
+        super::network::check_fork_network(s, source_vm_id, network).await?;
+    } else {
         req.network = super::network::fork_policy_network(
             s,
             source_vm_id,
