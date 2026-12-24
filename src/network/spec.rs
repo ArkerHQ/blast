@@ -7,15 +7,19 @@
 //! up.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     net::IpAddr,
     time::{Duration, SystemTime},
 };
 
-use policy_match::{HostPattern, MatchReading};
+use policy_match::{
+    template::{expand, Token},
+    HostPattern, MatchReading,
+};
 use serde::{Deserialize, Serialize};
 
-use super::policy::{self, expand, invalid, PolicyMatchVmState, PolicyRule, Refusal};
+use super::policy::{self, invalid, PolicyMatchVmState, PolicyRule, Refusal};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -416,8 +420,10 @@ impl Network {
     fn filled(&self, value: &str) -> Option<String> {
         let mut missing = false;
         let filled = expand(value, |token| {
-            let secret = token.strip_prefix("secret:")?;
-            let found = self.secrets.get(secret).cloned();
+            let Token::Secret(secret) = token else {
+                return None;
+            };
+            let found = self.secret(secret);
             missing |= found.is_none();
             found
         });
@@ -427,9 +433,14 @@ impl Network {
     /// A rewritten header's value: its secrets filled in, a secret the
     /// policy does not have left as written.
     pub fn rewritten(&self, value: &str) -> String {
-        expand(value, |token| {
-            self.secrets.get(token.strip_prefix("secret:")?).cloned()
+        expand(value, |token| match token {
+            Token::Secret(secret) => self.secret(secret),
+            _ => None,
         })
+    }
+
+    fn secret(&self, name: &str) -> Option<Cow<'_, str>> {
+        self.secrets.get(name).map(|value| value.as_str().into())
     }
 
     /// Every host a rule names that is not a wildcard, to be matched by
@@ -680,6 +691,14 @@ mod tests {
             rewrite.rewritten("Bearer ${secret:K} ${secret:GONE} $$5"),
             "Bearer k ${secret:GONE} $5"
         );
+    }
+
+    #[test]
+    fn a_secret_named_inside_other_braces_is_filled_in() {
+        let network = network(&json!({}));
+        assert_eq!(network.rewritten("${x ${secret:K}}"), "${x k}");
+        assert_eq!(network.filled("${x ${secret:K}}").unwrap(), "${x k}");
+        assert_eq!(network.filled("${x ${secret:GONE}}"), None);
     }
 
     #[test]
