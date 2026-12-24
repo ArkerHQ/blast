@@ -7,7 +7,6 @@ kind = "smolvm"       # recommended: libkrun-based microVMs, real hardware-isola
 binary = "smolvm"     # memory snapshotting (fork/snapshot/restore) via fork_snapshot/resume.
                        # Bare "smolvm" resolves via PATH; use an absolute path if it isn't on it.
 # mediated_egress = true  # decide each VM's outbound connections by its network rules
-                          # (needs a SmolVM whose virtio-net machines keep their port forwarder)
 
 # [backend]
 # kind = "docker"     # uses Docker daemon on this host; snapshot is commit-based, not a

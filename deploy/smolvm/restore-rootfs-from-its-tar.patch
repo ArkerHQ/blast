@@ -1,0 +1,68 @@
+diff --git a/src/portable_checkpoint.rs b/src/portable_checkpoint.rs
+index a814d802..e796a384 100644
+--- a/src/portable_checkpoint.rs
++++ b/src/portable_checkpoint.rs
+@@ -8841,10 +8841,12 @@ fn pin_restore_rootfs_in(
+         None => return Ok(None),
+     };
+     if default.as_deref() != Some(digest.as_str()) && store.installed(&digest).is_none() {
+-        if carried_dir.is_dir() {
+-            store.install_from_dir(&digest, &carried_dir)?;
+-        } else if carried_tar.is_file() {
++        // The tar first: unpacking it beside itself, as `create --from` does,
++        // masks the sticky bit of `/tmp`, which the digest counts.
++        if carried_tar.is_file() {
+             store.install_from_tar(&digest, &carried_tar)?;
++        } else if carried_dir.is_dir() {
++            store.install_from_dir(&digest, &carried_dir)?;
+         } else {
+             tracing::warn!(
+                 digest,
+@@ -10613,6 +10615,47 @@ mod tests {
+         );
+     }
+ 
++    /// An artifact carries its rootfs as a tar, which `create --from` also
++    /// unpacks beside it without `/tmp`'s sticky bit. The digest counts that
++    /// bit, so a host with another rootfs must install from the tar.
++    #[cfg(unix)]
++    #[test]
++    fn a_restore_installs_the_carried_tar_when_its_unpacked_copy_lost_the_sticky_bit() {
++        use std::os::unix::fs::PermissionsExt;
++        let temp = tempfile::tempdir().unwrap();
++        let set_tmp = |rootfs: &Path, mode| {
++            std::fs::set_permissions(rootfs.join("tmp"), std::fs::Permissions::from_mode(mode))
++                .unwrap();
++        };
++        let extracted = temp.path().join("extracted");
++        let carried = extracted.join("agent-rootfs");
++        std::fs::create_dir_all(carried.join("sbin")).unwrap();
++        std::fs::create_dir_all(carried.join("tmp")).unwrap();
++        std::fs::write(carried.join("sbin/init"), b"agent v1").unwrap();
++        set_tmp(&carried, 0o1777);
++        let digest = smolvm_pack::assets::agent_rootfs_digest(&carried).unwrap();
++        let mut tar =
++            tar::Builder::new(std::fs::File::create(extracted.join("agent-rootfs.tar")).unwrap());
++        tar.append_dir_all(".", &carried).unwrap();
++        tar.finish().unwrap();
++        set_tmp(&carried, 0o777);
++
++        let store = crate::agent::rootfs_store::Store::at(temp.path().join("store"));
++        let mut checkpoint = minimal_checkpoint_manifest();
++        checkpoint.agent_rootfs_digest = Some(digest.clone());
++        let partial = temp.path().join("partial");
++        std::fs::create_dir(&partial).unwrap();
++        pin_restore_rootfs_in(
++            &extracted,
++            &checkpoint,
++            &partial,
++            &store,
++            Some("sha256:other".into()),
++        )
++        .unwrap();
++        assert!(store.installed(&digest).is_some());
++    }
++
+     /// An extracted checkpoint with raw storage and overlay disks, ready to install.
+     #[cfg(unix)]
+     #[test]
