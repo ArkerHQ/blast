@@ -310,10 +310,12 @@ fn check_written_values<'v>(
         }
         let mut filled = None;
         let scanned: std::result::Result<(), Infallible> = scan_template(value, |text, token| {
-            if token.is_some_and(|token| !matches!(token, Token::Secret(_))) {
+            let secret = matches!(token, Some(Token::Secret(_)));
+            if token.is_some() && !secret {
                 filled.get_or_insert_with(|| text.to_owned());
             }
-            Ok(false)
+            // Read on past a secret, whose name may hold a `$`.
+            Ok(secret)
         });
         scanned.expect("nothing in the scan fails");
         if let Some(token) = filled {
@@ -706,6 +708,22 @@ mod tests {
         assert!(replaced.rules["rule-0"].owner_only());
         assert_eq!(replaced.rules["rule-1"].priority, 100);
         assert_eq!(replaced.secrets, current.secrets);
+    }
+
+    #[test]
+    fn a_secrets_name_is_not_read_as_a_template() {
+        let policy = |value: &str| {
+            written(&json!({
+                "rules": {"r": {"type": "outbound", "priority": 1, "match": {"hosts": ["a.com"]},
+                    "action": {"rewrite": {"headers": {"x": value}}}}},
+                "secrets": {"my$path": "s"},
+            }))
+        };
+        assert!(policy("${secret:my$path}").is_ok());
+        assert_eq!(
+            policy("${secret:my$path} $path").unwrap_err(),
+            unsupported("$path")
+        );
     }
 
     #[test]
