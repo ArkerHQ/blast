@@ -148,9 +148,9 @@ impl SecretWrite<'_> {
     /// the policy does not have. `matched` are its match values and token, and
     /// `sent` its rewrite's and gate's templates. A rule the write does not
     /// write (`written`) is left as it is unless the write removes the secret,
-    /// and so is a rewrite and gate sent again as stored (`resent`): unlike a
-    /// match or token, which would admit anyone, they only send the reference
-    /// as written.
+    /// and so is a rewrite and gate sent again as stored (`resent`). A match or
+    /// token is not: without its secret it matches nothing, so a `deny` by it
+    /// would refuse nothing.
     ///
     /// # Errors
     ///
