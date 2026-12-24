@@ -691,7 +691,14 @@ mod tests {
             rewrite.rewritten("Bearer ${secret:K} ${secret:GONE} $$5"),
             "Bearer k ${secret:GONE} $5"
         );
-        assert_eq!(rewrite.rewritten("${x ${secret:K}}"), "${x k}");
+    }
+
+    #[test]
+    fn a_secret_named_inside_other_braces_is_filled_in() {
+        let network = network(&json!({}));
+        assert_eq!(network.rewritten("${x ${secret:K}}"), "${x k}");
+        assert_eq!(network.filled("${x ${secret:K}}").unwrap(), "${x k}");
+        assert_eq!(network.filled("${x ${secret:GONE}}"), None);
     }
 
     #[test]
