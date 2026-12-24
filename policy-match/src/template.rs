@@ -126,11 +126,13 @@ pub fn scan_template<E>(
 #[must_use]
 pub fn secret_names(template: &str) -> Vec<String> {
     let mut names = Vec::new();
-    expand(template, |token| {
-        if let Token::Secret(name) = token {
+    expand(template, |token| match token {
+        // Read on past the name, which may hold a `$`.
+        Token::Secret(name) => {
             names.push(name.to_string());
+            Some(Cow::Borrowed(""))
         }
-        None
+        _ => None,
     });
     names
 }

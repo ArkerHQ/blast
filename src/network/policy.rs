@@ -716,10 +716,11 @@ mod tests {
             written(&json!({
                 "rules": {"r": {"type": "outbound", "priority": 1, "match": {"hosts": ["a.com"]},
                     "action": {"rewrite": {"headers": {"x": value}}}}},
-                "secrets": {"my$path": "s"},
+                "secrets": {"my$path": "s", "my${secret:X": "s"},
             }))
         };
         assert!(policy("${secret:my$path}").is_ok());
+        assert!(policy("${secret:my${secret:X}").is_ok());
         assert_eq!(
             policy("${secret:my$path} $path").unwrap_err(),
             unsupported("$path")
