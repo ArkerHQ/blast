@@ -1125,3 +1125,78 @@ async fn a_fork_is_recorded_with_what_it_was_forked_from() {
         "{events}"
     );
 }
+
+#[tokio::test]
+async fn a_session_refuses_a_variable_no_run_could_start_with() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::default());
+    let vm_id = add_source(&s, None).await;
+    let open = |env: serde_json::Value| {
+        super::runs::post_session(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+            axum::Json(serde_json::from_value(serde_json::json!({ "env": env })).unwrap()),
+        )
+    };
+
+    for env in [
+        serde_json::json!({"A": "x\0y"}),
+        serde_json::json!({"A\0B": "x"}),
+    ] {
+        let refused = open(env.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{env}"
+        );
+    }
+    assert_eq!(
+        s.store.get(&vm_id).await.unwrap().client_sessions().count(),
+        0
+    );
+    assert!(open(serde_json::json!({"A-B": "x"})).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_network_may_not_name_a_secret_it_lacks() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let vm_id = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let network = |secrets: serde_json::Value| -> crate::network::Network {
+        serde_json::from_value(serde_json::json!({
+            "rules": {"r": {"type": "inbound", "priority": 1, "action": "allow",
+                "match": {"ports": [80], "headers": {"x-token": ["${secret:S}"]}}}},
+            "secrets": secrets,
+        }))
+        .unwrap()
+    };
+    let put = |network| {
+        super::network::put_network(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+            axum::http::HeaderMap::new(),
+            axum::Json(network),
+        )
+    };
+    let fork = |network| {
+        let request = ForkRequest {
+            source_vm_id: Some(vm_id.clone()),
+            network: Some(network),
+            ..ForkRequest::default()
+        };
+        handle_fork(&s, None, request)
+    };
+
+    let lacking = network(serde_json::json!({}));
+    for refused in [
+        put(lacking.clone()).await.unwrap_err(),
+        fork(lacking).await.unwrap_err(),
+    ] {
+        assert_eq!(refused.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+    assert!(s.networks.rules(&vm_id).await.rules.is_empty());
+
+    let holding = network(serde_json::json!({"S": "s"}));
+    assert!(put(holding.clone()).await.is_ok());
+    assert!(fork(holding).await.is_ok());
+}

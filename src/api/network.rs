@@ -50,7 +50,11 @@ pub async fn put_network(
                 .ok_or_else(|| ApiError::bad_request("If-Match must be a revision"))
         })
         .transpose()?;
-    let written = write_network(&s, &vm_id, expected, |_| Ok(network)).await?;
+    let written = write_network(&s, &vm_id, expected, |held| {
+        check_whole(&held.network, &network)?;
+        Ok(network)
+    })
+    .await?;
     Ok(Json(written.network))
 }
 
@@ -99,11 +103,32 @@ pub async fn change_policy(
     reading: Option<MatchReading>,
 ) -> Result<VmNetwork, ApiError> {
     write_network(s, vm_id, None, |held| {
-        let mut network = change.apply(&held.network);
+        let mut network = change.apply(&held.network).map_err(policy_refusal)?;
         network.reading = reading.unwrap_or(network.reading);
         Ok(network)
     })
     .await
+}
+
+/// Refuses `network`, written whole over `held`, when one of its rules names a
+/// secret it does not have.
+fn check_whole(held: &Network, network: &Network) -> Result<(), ApiError> {
+    Change::replacing_rules()
+        .check_secrets(held, network)
+        .map_err(policy_refusal)
+}
+
+/// [`check_whole`] for the network a fork brings in place of its source's.
+pub async fn check_fork_network(
+    s: &AppState,
+    source_vm_id: Option<&str>,
+    network: &Network,
+) -> Result<(), ApiError> {
+    let held = match source_vm_id {
+        Some(source) => s.networks.rules(source).await,
+        None => Network::default(),
+    };
+    check_whole(&held, network)
 }
 
 /// The network a fork asks for through the API: its source's, with the
@@ -114,23 +139,26 @@ pub async fn fork_policy_network(
     source_vm_id: Option<&str>,
     change: Option<Change>,
     reading: Option<MatchReading>,
-) -> Option<Network> {
+) -> Result<Option<Network>, ApiError> {
     let held = match source_vm_id {
         Some(source) => s.networks.get(source).await.map(|held| held.network),
         None => None,
     };
     if change.is_none() && (held.is_none() || reading.is_none()) {
-        return None;
+        return Ok(None);
     }
     let held = held.unwrap_or_default();
-    let mut network = change.map_or_else(|| held.clone(), |change| change.apply(&held));
+    let mut network = match change {
+        Some(change) => change.apply(&held).map_err(policy_refusal)?,
+        None => held,
+    };
     network.reading = reading.unwrap_or(network.reading);
-    Some(network)
+    Ok(Some(network))
 }
 
 pub fn policy_refusal(refusal: Refusal) -> ApiError {
     match refusal {
-        Refusal::Invalid(message) => ApiError::bad_request(message),
+        Refusal::Invalid(message) => ApiError::bad_request_field("request", message),
         Refusal::Unsupported(field) => ApiError::unsupported(
             Some("network_policy"),
             format!("Network policy rules that use `{field}` are not available for VMs on BLAST workers"),
