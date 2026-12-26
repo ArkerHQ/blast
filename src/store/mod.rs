@@ -5,11 +5,12 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use crate::backend::{Resources, VmHandle};
@@ -50,6 +51,9 @@ pub struct VmRecord {
     pub handle: Option<VmHandle>,
     /// Wall-clock time of last activity (run, resume, fork).
     pub last_active: Instant,
+    /// When its machine last began to serve it, after a fork or a resume.
+    /// `None` when that was before this process started.
+    pub live_since: Option<Instant>,
     /// Wall-clock time the VM entered a non-running state (for TTL tracking).
     pub idle_since: Option<Instant>,
     pub sessions: HashMap<String, SessionRecord>,
@@ -60,7 +64,15 @@ pub struct VmRecord {
     pub storing: bool,
     /// When storing the snapshot last failed, so retries back off.
     pub store_failed_at: Option<Instant>,
+    /// Cancelled once a delete of the VM waits for it, which ends a request's
+    /// wait for room to resume it.
+    pub deleting: CancellationToken,
 }
+
+/// How long a VM serves, once forked or resumed, before pressure may suspend
+/// it: about what a suspend and a resume take. Its first request is often
+/// still on its way, and would otherwise wait out both.
+const MIN_LIVE: Duration = Duration::from_secs(5);
 
 impl VmRecord {
     pub fn new(vm_id: String, state: VmState, resources: Resources) -> Self {
@@ -77,12 +89,30 @@ impl VmRecord {
             snapshot_dir: None,
             handle: None,
             last_active: Instant::now(),
+            live_since: None,
             idle_since: None,
             sessions: HashMap::new(),
             snapshot_stored: false,
             storing: false,
             store_failed_at: None,
+            deleting: CancellationToken::new(),
         }
+    }
+
+    /// Its machine `handle`, just forked or resumed, serves it from now on.
+    pub fn go_live(&mut self, handle: VmHandle) {
+        let now = Instant::now();
+        self.state = VmState::Running;
+        self.handle = Some(handle);
+        self.last_active = now;
+        self.live_since = Some(now);
+        self.idle_since = None;
+    }
+
+    /// Whether it has served for long enough to be suspended under pressure.
+    pub fn is_settled(&self) -> bool {
+        self.live_since
+            .map_or(true, |since| since.elapsed() >= MIN_LIVE)
     }
 
     /// The VM's sessions, without the internal ones.

@@ -1200,3 +1200,106 @@ async fn a_whole_network_may_not_name_a_secret_it_lacks() {
     assert!(put(holding.clone()).await.is_ok());
     assert!(fork(holding).await.is_ok());
 }
+
+/// A worker whose pool holds `vms` of `add_source`'s VMs, reclaiming memory
+/// when it runs short.
+fn app_with_room_for(data: &Path, backend: Arc<SlowBackend>, vms: u64) -> AppState {
+    let mut s = app(data, backend);
+    s.total_resources.memory_mib = 256 * vms;
+    crate::lifecycle::spawn(&s.config.lifecycle, &s);
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_waiting_for_room_can_be_given_its_sources() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app_with_room_for(data.path(), Arc::new(SlowBackend::default()), 2);
+    let source = running_vm(&s).await;
+    let other = running_vm(&s).await;
+    s.store.mark_busy(&other).await;
+
+    // Only the source is idle, so only its room can become the fork's.
+    tokio::time::timeout(Duration::from_secs(10), fork_from(&s, &source))
+        .await
+        .expect("the fork never got room")
+        .unwrap();
+
+    let source = s.store.get(&source).await.unwrap();
+    assert_eq!(source.state, VmState::Suspended);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_vm_is_still_running_when_its_first_command_arrives() {
+    let data = tempfile::tempdir().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let s = app_with_room_for(data.path(), backend.clone(), 1);
+    let first = running_vm(&s).await;
+    // Other requests keep asking for room while these forks run.
+    let store = s.store.clone();
+    tokio::spawn(async move {
+        loop {
+            store.request_admission_pass();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    // The first VM's room goes to a fork, and then a second fork wants it.
+    let forks: Vec<_> = (0..2)
+        .map(|_| {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let request = ForkRequest {
+                    image: Some("test".into()),
+                    resources: serde_json::from_value(serde_json::json!({ "memory_mib": 256 }))
+                        .unwrap(),
+                    ..ForkRequest::default()
+                };
+                let vm = handle_fork(&s, None, request).await.unwrap();
+                let forked = s.store.get(&vm.vm_id).await.unwrap().handle.unwrap();
+                // What a request takes to arrive.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let run = run_body(serde_json::json!({ "command": "echo hi" }));
+                let _ = handle_run(&s, &vm.vm_id, run, None).await.unwrap();
+                let ran = s.store.get(&vm.vm_id).await.unwrap().handle.unwrap();
+                assert_eq!(forked.id, ran.id, "suspended before its first command");
+            })
+        })
+        .collect();
+    for fork in forks {
+        tokio::time::timeout(Duration::from_secs(30), fork)
+            .await
+            .expect("a fork never got room")
+            .unwrap();
+    }
+    assert_eq!(s.store.get(&first).await.unwrap().state, VmState::Suspended);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_vm_ends_its_wait_for_room() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app_with_room_for(data.path(), Arc::new(SlowBackend::default()), 1);
+    let other = running_vm(&s).await;
+    s.store.mark_busy(&other).await;
+    let vm_id = add_source(&s, None).await;
+    write_local_snapshot(&s, &vm_id).await;
+    let waiting = {
+        let (s, vm_id) = (s.clone(), vm_id.clone());
+        tokio::spawn(async move { handle_run(&s, &vm_id, run_request(300), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(5),
+        delete_vm(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+        ),
+    )
+    .await
+    .expect("the delete waited for the run");
+
+    assert!(deleted.unwrap().0.deleted);
+    assert_eq!(
+        waiting.await.unwrap().unwrap_err().status(),
+        axum::http::StatusCode::NOT_FOUND
+    );
+}
