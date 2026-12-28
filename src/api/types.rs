@@ -23,6 +23,7 @@ pub struct ForkRequest {
     pub name: Option<String>,
     pub description: Option<String>,
     pub resources: Option<ResourcesInput>,
+    pub resources_autoscaling: Option<serde_json::Value>,
     /// Credentials for pulling `image` from a private registry (ghcr.io, a
     /// private Docker Hub repo, ECR, etc). Used only for this one pull, never
     /// stored. Ignored when forking from a source VM, which has no registry

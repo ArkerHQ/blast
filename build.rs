@@ -1,18 +1,23 @@
-//! Builds the in-VM relay (`relay/main.rs`) as one static binary, which the
-//! `SmolVM` backend embeds and copies into a VM under mediated egress.
+//! Builds static Linux guest helpers and a native output reader for tests.
 
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=relay/main.rs");
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("blast-relay");
+    build("relay/main.rs", "blast-relay", true);
+    build("relay/capture.rs", "blast-capture", true);
+    build("relay/capture.rs", "host-capture", false);
+}
+
+fn build(source: &str, name: &str, guest: bool) {
+    println!("cargo:rerun-if-changed={source}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join(name);
     let os = env::var("CARGO_CFG_TARGET_OS").expect("target OS");
-    if os != "linux" && os != "macos" {
+    if (os != "linux" && os != "macos" && os != "windows") || (os == "windows" && !guest) {
         fs::write(&out, []).expect("write an empty relay");
         return;
     }
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let target = if os == "macos" {
+    let target = if os != "linux" && guest {
         format!(
             "{}-unknown-linux-musl",
             env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture")
@@ -21,7 +26,7 @@ fn main() {
         env::var("TARGET").expect("TARGET")
     };
     let mut command = Command::new(&rustc);
-    if os == "macos" {
+    if os != "linux" && guest {
         let sysroot = Command::new(&rustc)
             .args(["--print", "sysroot"])
             .output()
@@ -34,10 +39,13 @@ fn main() {
         )
         .join("lib/rustlib")
         .join(env::var("HOST").expect("host target"))
-        .join("bin/rust-lld");
+        .join(format!("bin/rust-lld{}", env::consts::EXE_SUFFIX));
         command
             .arg("-C")
             .arg(format!("linker={}", linker.display()));
+    }
+    if guest {
+        command.args(["-C", "target-feature=+crt-static"]);
     }
     let status = command
         .args([
@@ -49,11 +57,9 @@ fn main() {
             "panic=abort",
             "-C",
             "strip=symbols",
-            "-C",
-            "target-feature=+crt-static",
             "--target",
             &target,
-            "relay/main.rs",
+            source,
             "-o",
         ])
         .arg(&out)

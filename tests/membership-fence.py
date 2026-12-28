@@ -17,6 +17,7 @@ import urllib.parse
 class ControlPlane(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     reject_heartbeats = False
+    allow_tunnel = False
     first_incarnation = None
     incarnations = []
     worker_ids = []
@@ -72,6 +73,11 @@ class ControlPlane(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not type(self).allow_tunnel:
+            self.send_response(503)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         key = self.headers["Sec-WebSocket-Key"]
         accept = base64.b64encode(hashlib.sha1(
             (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
@@ -193,11 +199,25 @@ def main():
             raise AssertionError(output)
 
         first = start(binary, config)
+        deadline = time.monotonic() + 5
+        while not ControlPlane.worker_ids:
+            if first.poll() is not None:
+                raise AssertionError(first.communicate()[0])
+            if time.monotonic() > deadline:
+                first.terminate()
+                raise AssertionError("worker did not heartbeat")
+            time.sleep(.05)
+        health = [binary, "--config", str(config), "health", "--ready"]
+        if subprocess.run(health, env=worker_env(), capture_output=True, timeout=10).returncode == 0:
+            first.terminate()
+            raise AssertionError("worker without a tunnel reported ready")
+        ControlPlane.allow_tunnel = True
         if not ControlPlane.tunnel_opened.wait(5):
             first.terminate()
             output, _ = first.communicate(timeout=5)
             raise AssertionError(f"worker did not establish its tunnel: {output}")
 
+        subprocess.run(health, env=worker_env(), capture_output=True, timeout=10, check=True)
         if os.name != "nt" and data_dir.stat().st_mode & 0o077:
             raise AssertionError("worker data directory is accessible to other users")
         host_identity = (data_dir / "worker_host").read_text().strip()

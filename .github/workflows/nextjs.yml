@@ -30,9 +30,9 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Clean install dependencies
-        run: npm ci || npm install  # Try clean install, fall back to regular install
+        run: npm ci
       - name: Build with Next.js
         run: npm run build
       - name: Upload artifact

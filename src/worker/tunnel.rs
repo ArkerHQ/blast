@@ -42,7 +42,12 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(45);
 
 /// Keeps the tunnel open to whatever URL the latest heartbeat named,
 /// reconnecting with capped exponential backoff.
-pub async fn run(mut url_rx: watch::Receiver<Option<String>>, api_key: String, router: Router) {
+pub async fn run(
+    mut url_rx: watch::Receiver<Option<String>>,
+    api_key: String,
+    router: Router,
+    control_plane: super::client::ControlPlane,
+) {
     let mut retry = FIRST_RETRY;
     loop {
         let Ok(url) = url_rx
@@ -56,6 +61,7 @@ pub async fn run(mut url_rx: watch::Receiver<Option<String>>, api_key: String, r
         match connect(&url, &api_key).await {
             Ok(ws) => {
                 info!(%url, "tunnel connected");
+                control_plane.tunnel_ready(true);
                 tokio::select! {
                     result = serve(ws, router.clone()) => match result {
                         Ok(()) => info!("tunnel closed"),
@@ -63,6 +69,7 @@ pub async fn run(mut url_rx: watch::Receiver<Option<String>>, api_key: String, r
                     },
                     changed = url_rx.changed() => {
                         if changed.is_err() {
+                            control_plane.tunnel_ready(false);
                             return;
                         }
                         info!("tunnel membership changed; closing connection");
@@ -73,6 +80,7 @@ pub async fn run(mut url_rx: watch::Receiver<Option<String>>, api_key: String, r
                 warn!(%url, err = %format!("{e:#}"), retry_in = ?retry, "tunnel connect failed");
             }
         }
+        control_plane.tunnel_ready(false);
         // A connection that held for a while was healthy: start over at the
         // shortest delay rather than where the last outage left off.
         if connected_at.elapsed() > MAX_RETRY {

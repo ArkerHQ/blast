@@ -15,10 +15,8 @@ done
 [[ -x $binary ]] || { echo "build BLAST first: cargo build --release" >&2; exit 1; }
 [[ -c /dev/kvm ]] || { echo "/dev/kvm is required" >&2; exit 1; }
 
-original_kvm=$(stat -c %a /dev/kvm)
 cleanup() {
   kubectl --kubeconfig "$kubeconfig" delete namespace "$namespace" --wait=true --timeout=60s >/dev/null 2>&1 || true
-  chmod "$original_kvm" /dev/kvm
   rm -rf "$host_root"
 }
 diagnostics() {
@@ -32,7 +30,11 @@ rm -rf "$host_root"
 kubectl --kubeconfig "$kubeconfig" delete namespace "$namespace" --wait=true --timeout=60s \
   >/dev/null 2>&1 || true
 install -d -o 65532 -g 65532 -m 0700 "$host_root"
-chmod a+rw /dev/kvm
+kvm_group=$(stat -c %g /dev/kvm)
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$host_root/ca.key" -out "$host_root/ca.crt"   -days 1 -subj /CN=cluster-test-ca >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -keyout "$host_root/tls.key" -out "$host_root/server.csr"   -subj /CN=blast-control-plane >/dev/null 2>&1
+printf 'subjectAltName=DNS:blast-control-plane\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$host_root/extensions"
+openssl x509 -req -in "$host_root/server.csr" -CA "$host_root/ca.crt" -CAkey "$host_root/ca.key"   -CAcreateserial -out "$host_root/tls.crt" -days 1 -extfile "$host_root/extensions" >/dev/null 2>&1
 
 image_name=docker.io/library/blast-k3s-e2e
 image_tag="$image_name:$(sha256sum "$binary" "$repo/tests/fake-smolvm-k3s.sh" | sha256sum | cut -c1-16)"
@@ -45,6 +47,8 @@ k3s ctr images import "$host_root/worker.tar" >/dev/null
 k3s ctr images tag "$image_tag" "$image_ref" >/dev/null
 
 kubectl --kubeconfig "$kubeconfig" create namespace "$namespace"
+kubectl --kubeconfig "$kubeconfig" -n "$namespace" create secret tls blast-tls   --cert="$host_root/tls.crt" --key="$host_root/tls.key"
+kubectl --kubeconfig "$kubeconfig" -n "$namespace" create configmap blast-ca --from-file=ca.crt="$host_root/ca.crt"
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" create configmap blast-tools \
   --from-file=control-plane.py="$repo/tests/fake-control-plane.py"
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" create secret generic blast-pool \
@@ -63,8 +67,15 @@ spec:
     - name: server
       image: docker.io/library/python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
       command: [python3, /tools/control-plane.py]
-      volumeMounts: [{name: tools, mountPath: /tools}]
-  volumes: [{name: tools, configMap: {name: blast-tools}}]
+      env:
+        - {name: TLS_CERT, value: /tls/tls.crt}
+        - {name: TLS_KEY, value: /tls/tls.key}
+      volumeMounts:
+        - {name: tools, mountPath: /tools}
+        - {name: tls, mountPath: /tls, readOnly: true}
+  volumes:
+    - {name: tools, configMap: {name: blast-tools}}
+    - {name: tls, secret: {secretName: blast-tls}}
 ---
 apiVersion: v1
 kind: Service
@@ -78,6 +89,7 @@ kubectl kustomize --load-restrictor=LoadRestrictionsNone "$repo/tests/kubernetes
   | sed "s|blast-k3s-e2e:IMAGE|$image_ref|" \
   | kubectl --kubeconfig "$kubeconfig" apply -f -
 
+kubectl --kubeconfig "$kubeconfig" -n "$namespace" patch daemonset blast --type=strategic -p "{\"spec\":{\"template\":{\"spec\":{\"securityContext\":{\"supplementalGroups\":[$kvm_group]},\"containers\":[{\"name\":\"blast\",\"env\":[{\"name\":\"SSL_CERT_FILE\",\"value\":\"/ca/ca.crt\"}],\"volumeMounts\":[{\"name\":\"ca\",\"mountPath\":\"/ca\",\"readOnly\":true}]}],\"volumes\":[{\"name\":\"ca\",\"configMap\":{\"name\":\"blast-ca\"}}]}}}}"
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" wait --for=condition=Ready pod/blast-control-plane --timeout=120s
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" rollout status daemonset/blast --timeout=120s
 pod=$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod -l "$selector" --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
@@ -88,6 +100,8 @@ container = pod["spec"]["containers"][0]
 security = pod["spec"]["securityContext"]
 assert container["image"] == sys.argv[1]
 assert container["imagePullPolicy"] == "Never"
+assert container["securityContext"].get("privileged", False) is False
+assert container["securityContext"]["readOnlyRootFilesystem"] is True
 assert security["runAsNonRoot"] and security["runAsUser"] == 65532 and security["runAsGroup"] == 65532
 assert pod["spec"]["automountServiceAccountToken"] is False
 assert pod["spec"]["serviceAccountName"] == "blast"
@@ -118,7 +132,7 @@ kind = "smolvm"
 binary = "/usr/local/bin/fake-smolvm"
 [resources]
 vcpu = 2
-memory_mib = 512
+memory_mib = 1536
 disk_mib = 2048
 admission_queue_secs = 5
 [lifecycle]

@@ -65,6 +65,7 @@ struct Remote {
     incarnation: String,
     api_key: String,
     ready: tokio::sync::watch::Sender<bool>,
+    tunnel_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Why a call failed: worth retrying, or refused for good.
@@ -121,6 +122,7 @@ impl ControlPlane {
                 incarnation: incarnation.to_owned(),
                 api_key: cfg.api_key.clone(),
                 ready,
+                tunnel_ready: std::sync::Arc::default(),
             }),
         }
     }
@@ -152,6 +154,26 @@ impl ControlPlane {
             CallError::Transient(anyhow::Error::new(e).context("heartbeat response"))
         })?;
         Ok(response)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        match &self.target {
+            Target::Local(_) => true,
+            Target::Remote(remote) => {
+                *remote.ready.borrow()
+                    && remote
+                        .tunnel_ready
+                        .load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+    }
+
+    pub fn tunnel_ready(&self, ready: bool) {
+        if let Target::Remote(remote) = &self.target {
+            remote
+                .tunnel_ready
+                .store(ready, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub fn mark_ready(&self) {
