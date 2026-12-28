@@ -233,25 +233,24 @@ async fn decide(mut stream: TcpStream, app: &AppState, binding: &EgressBinding) 
         return Ok(());
     }
     let rules = app.networks.rules(&vm_id).await;
-    if rules.egress.allows_everything() {
+    if rules.allows_every_connection() {
         stream.write_all(&[ALLOW_DIRECT]).await?;
         return Ok(());
     }
     let name = flow_name(&flow.initial, flow.destination.port());
-    let resolved = app.resolver.resolve(rules.egress.exact_hosts()).await;
-    let lookup = |host: &str| resolved.get(host).cloned().unwrap_or_default();
+    let resolved = app.resolver.resolve(rules.exact_hosts()).await;
+    let lookup = |host: &str| Resolver::addresses(&resolved, host);
     let connection = Connection {
         ip: flow.destination.ip(),
         port: flow.destination.port(),
         name: name.as_deref(),
         resolved: &lookup,
     };
-    let mut verdict = rules.egress.decide(&connection);
+    let mut verdict = rules.decide(&connection);
     if let (ConnectionVerdict::Allow, Some(name)) = (verdict, name.as_deref()) {
         let by_name = rules
-            .egress
             .deciding_rule(&connection)
-            .is_some_and(|rule| rule.hosts.is_some());
+            .is_some_and(|rule| rule.criteria().hosts.is_some());
         if by_name && !app.resolver.pins(name, flow.destination.ip()).await {
             verdict = ConnectionVerdict::Deny;
         }
@@ -294,7 +293,8 @@ async fn vm_of(app: &AppState, machine: &str) -> Option<String> {
 pub fn flow_name(initial: &[u8], port: u16) -> Option<String> {
     let name =
         tls_server_name(initial).or_else(|| (port != 443).then(|| http_host(initial)).flatten())?;
-    spec::canonical_name(&name)
+    policy_match::canonical_host(&name)
+        .filter(|name| name.parse::<IpAddr>().is_err() && !name.starts_with('['))
 }
 
 /// The SNI of a TLS `ClientHello` that starts `bytes`.
@@ -404,7 +404,7 @@ impl Resolver {
     /// only to an address of that name, never to one the guest picked. A
     /// name whose answers rotate is looked up again before it is refused.
     pub async fn pins(&self, name: &str, ip: IpAddr) -> bool {
-        let Some(name) = spec::canonical_name(name) else {
+        let Some(name) = policy_match::canonical_host(name) else {
             return false;
         };
         let holds = |ips: &[IpAddr]| {
@@ -417,13 +417,20 @@ impl Resolver {
         holds(&self.look_up(&name).await)
     }
 
+    /// The addresses `resolved` holds for `host`, as a rule names it.
+    pub fn addresses(resolved: &HashMap<String, Vec<IpAddr>>, host: &str) -> Vec<IpAddr> {
+        policy_match::canonical_host(host)
+            .and_then(|host| resolved.get(&host).cloned())
+            .unwrap_or_default()
+    }
+
     /// The addresses of each of `hosts`, looked up together.
     pub async fn resolve<'a>(
         &self,
         hosts: impl Iterator<Item = &'a str>,
     ) -> HashMap<String, Vec<IpAddr>> {
         let names: std::collections::HashSet<String> =
-            hosts.filter_map(spec::canonical_name).collect();
+            hosts.filter_map(policy_match::canonical_host).collect();
         futures::future::join_all(names.into_iter().map(|name| async move {
             let ips = match self.cached(&name).await {
                 Some(ips) => ips,

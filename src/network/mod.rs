@@ -11,7 +11,9 @@
 pub mod ca;
 pub mod decider;
 pub mod intercept;
+pub mod policy;
 pub mod schedule;
+mod sealed;
 pub mod spec;
 
 use std::{
@@ -23,6 +25,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use sealed::{Cipher, Location};
 pub use spec::Network;
 
 /// What this worker keeps of one VM's network.
@@ -51,6 +54,32 @@ impl VmNetwork {
             ..self.clone()
         }
     }
+
+    /// One kept by this worker or by 0.1.5. 0.1.5 kept its rules in a format
+    /// this worker does not read, so such a VM is refused every outbound
+    /// connection, and only its owner reaches its ports, until its network
+    /// is written again; its schedule is kept.
+    fn read(bytes: &[u8], vm_id: &str) -> serde_json::Result<Self> {
+        let mut kept: serde_json::Value = serde_json::from_slice(bytes)?;
+        if let Some(network) = kept.get_mut("network") {
+            let old = ["egress", "inbound", "document"]
+                .iter()
+                .any(|field| network.get(field).is_some());
+            if old {
+                tracing::warn!(
+                    vm_id,
+                    "the VM's network is in 0.1.5's format: it is refused every outbound \
+                     connection until its network is written again"
+                );
+                *network = serde_json::json!({
+                    "rules": {"refuse-all": {"type": "outbound", "priority": 1, "action": "deny"}},
+                    "schedule": network.get("schedule").cloned().unwrap_or_default(),
+                    "revision": network.get("revision").cloned().unwrap_or_else(|| 0.into()),
+                });
+            }
+        }
+        serde_json::from_value(kept)
+    }
 }
 
 /// Every VM's network, kept one file per VM under the data directory: the
@@ -59,12 +88,59 @@ impl VmNetwork {
 pub struct Networks {
     inner: Arc<RwLock<HashMap<String, VmNetwork>>>,
     dir: Option<Arc<PathBuf>>,
+    cipher: Option<Arc<Cipher>>,
     /// Signers made from each VM's CA, made once.
     signers: Arc<std::sync::Mutex<HashMap<String, Arc<ca::Signer>>>>,
 }
 
 impl Networks {
+    #[cfg(test)]
     pub fn durable(data_dir: &Path) -> anyhow::Result<Self> {
+        Self::load(data_dir, None)
+    }
+
+    pub fn configured(
+        data_dir: &Path,
+        worker: &crate::config::WorkerConfig,
+    ) -> anyhow::Result<Self> {
+        let remote = worker.remote()?;
+        let cipher = match worker.network_key_file.as_deref() {
+            Some(path) => Some(Arc::new(Cipher::load(
+                path,
+                data_dir,
+                worker.storage_dir.as_deref(),
+                remote
+                    .as_ref()
+                    .map_or("standalone", |config| config.pool_id.as_str()),
+                worker.migrate_plaintext_network,
+            )?)),
+            None if remote.is_some() || worker.migrate_plaintext_network => {
+                anyhow::bail!(
+                    "[worker] network_key_file is required for pool workers and migration"
+                )
+            }
+            None => None,
+        };
+        Self::load(data_dir, cipher)
+    }
+
+    /// Check any local snapshot before allowing pending generations to be uploaded.
+    /// A snapshot may legitimately predate the live network revision.
+    pub fn check_snapshot(&self, snap_dir: &Path, vm_id: &str) -> std::io::Result<()> {
+        if let Some(cipher) = &self.cipher {
+            let path = snap_dir.join(PORTABLE_FILE);
+            if path.try_exists()? {
+                cipher.read(&path, std::fs::read(&path)?, vm_id, Location::Snapshot)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub const fn encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    fn load(data_dir: &Path, cipher: Option<Arc<Cipher>>) -> anyhow::Result<Self> {
         let dir = data_dir.join("network");
         std::fs::create_dir_all(&dir)?;
         let mut networks = HashMap::new();
@@ -77,12 +153,17 @@ impl Networks {
             else {
                 continue;
             };
-            let network: VmNetwork = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let bytes = std::fs::read(&path)?;
+            let network = match &cipher {
+                Some(cipher) => cipher.read(&path, bytes, vm_id, Location::Local)?,
+                None => VmNetwork::read(&bytes, vm_id)?,
+            };
             networks.insert(vm_id.to_owned(), network);
         }
         Ok(Self {
             inner: Arc::new(RwLock::new(networks)),
             dir: Some(Arc::new(dir)),
+            cipher,
             signers: Arc::default(),
         })
     }
@@ -186,6 +267,19 @@ impl Networks {
         }
     }
 
+    fn serialize(
+        &self,
+        vm_id: &str,
+        network: &VmNetwork,
+        location: Location,
+    ) -> std::io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(network).map_err(std::io::Error::other)?;
+        match &self.cipher {
+            Some(cipher) => cipher.seal(bytes, vm_id, location),
+            None => Ok(bytes),
+        }
+    }
+
     fn persist(&self, vm_id: &str, network: Option<&VmNetwork>) -> std::io::Result<()> {
         let Some(dir) = &self.dir else {
             return Ok(());
@@ -194,7 +288,7 @@ impl Networks {
         match network {
             Some(network) => crate::durable::write_private_atomic(
                 &path,
-                &serde_json::to_vec(network).map_err(std::io::Error::other)?,
+                &self.serialize(vm_id, network, Location::Local)?,
             ),
             None => match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -212,9 +306,12 @@ impl Networks {
     pub async fn write_portable(&self, snap_dir: &Path, vm_id: &str) -> std::io::Result<()> {
         let path = snap_dir.join(PORTABLE_FILE);
         match self.get(vm_id).await {
+            None if self.encrypted() => {
+                Err(std::io::Error::other("missing VM network at checkpoint"))
+            }
             Some(network) => crate::durable::write_private_atomic(
                 &path,
-                &serde_json::to_vec(&network).map_err(std::io::Error::other)?,
+                &self.serialize(vm_id, &network, Location::Snapshot)?,
             ),
             None => match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -224,13 +321,18 @@ impl Networks {
     }
 
     pub async fn restore_portable(&self, snap_dir: &Path, vm_id: &str) -> std::io::Result<()> {
-        match std::fs::read(snap_dir.join(PORTABLE_FILE)) {
+        let path = snap_dir.join(PORTABLE_FILE);
+        match std::fs::read(&path) {
             Ok(bytes) => {
-                let network: VmNetwork =
-                    serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+                let network = match &self.cipher {
+                    Some(cipher) => cipher.read(&path, bytes, vm_id, Location::Snapshot)?,
+                    None => VmNetwork::read(&bytes, vm_id).map_err(std::io::Error::other)?,
+                };
                 self.adopt(vm_id, network).await
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.forget(vm_id).await,
+            Err(error) if !self.encrypted() && error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget(vm_id).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -268,5 +370,44 @@ impl Networks {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A VM's network as 0.1.5 kept it, written by 0.1.5's own code.
+    const V015_RECORD: &str = r#"{"network":{"egress":{"default":"deny","rules":[{"action":"allow","hosts":[{"name":"example.com","subdomains":false}]}]},"inbound":{"rules":[{"action":"allow","ports":[8080]}],"restricted":true},"schedule":[],"document":null,"revision":1},"ca":null,"ca_trusted":false,"fired":{}}"#;
+
+    #[tokio::test]
+    async fn a_network_kept_by_0_1_5_refuses_everything_until_written_again() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("network")).unwrap();
+        std::fs::write(data.path().join("network/vm-old.json"), V015_RECORD).unwrap();
+        let snap = tempfile::tempdir().unwrap();
+        std::fs::write(snap.path().join(PORTABLE_FILE), V015_RECORD).unwrap();
+
+        let networks = Networks::durable(data.path()).unwrap();
+        let held = networks.rules("vm-old").await;
+        assert!(!held.allows_every_connection());
+        assert!(held
+            .rules
+            .values()
+            .all(|rule| rule.outbound() && !rule.allows()));
+        assert_eq!(held.revision, 1);
+
+        networks
+            .restore_portable(snap.path(), "vm-restored")
+            .await
+            .unwrap();
+        assert_eq!(networks.rules("vm-restored").await, held);
+
+        networks
+            .put("vm-old", VmNetwork::default(), Some(1))
+            .await
+            .unwrap();
+        let reread = Networks::durable(data.path()).unwrap();
+        assert!(reread.rules("vm-old").await.allows_every_connection());
     }
 }

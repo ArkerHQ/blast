@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use tokio::{process::Command, sync::Semaphore};
 
 use super::{Captured, Ended, Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
-use crate::network::spec::HostName;
 
 /// Fields returned by `smolvm machine ls --json`.
 #[derive(serde::Deserialize)]
@@ -38,7 +37,7 @@ impl MachineInfo {
 
     /// Whether the machine's allow list is the one `resolvable` sets, as
     /// `SmolVM` stores it: a name exactly as `=name`.
-    fn allows(&self, resolvable: Option<&[HostName]>) -> bool {
+    fn allows(&self, resolvable: Option<&[String]>) -> bool {
         let hosts: Vec<String> = host_patterns(resolvable)
             .into_iter()
             .map(|pattern| {
@@ -67,7 +66,17 @@ pub struct SmolvmBackend {
     /// The decider every machine's outbound TCP is put to; see
     /// [`crate::network::decider`].
     egress: Option<Arc<crate::network::decider::EgressBinding>>,
+    /// The loopback host port each machine under mediated egress publishes
+    /// its relay on, once it has one; see [`Self::connect_relayed`].
+    relays: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<u16>>>>>,
 }
+
+/// The relay a VM under mediated egress is reached through (`relay/main.rs`,
+/// built by `build.rs`), and where it goes in the VM.
+#[cfg(unix)]
+const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blast-relay"));
+#[cfg(unix)]
+const GUEST_RELAY: &str = "/tmp/.blast-relay";
 
 /// `SmolVM`'s guest agent serves this many connections at once (its
 /// `MAX_CONCURRENT_CONNECTIONS`) and accepts none while they are all in use:
@@ -119,7 +128,7 @@ const NO_NAME: &str = "nothing.invalid";
 /// The allow list a machine resolves `resolvable` under: every reachable
 /// address, and the names as `SmolVM` reads a host pattern, a name exactly
 /// or `*.` every name below it.
-fn allow_list_args(resolvable: Option<&[HostName]>) -> Vec<String> {
+fn allow_list_args(resolvable: Option<&[String]>) -> Vec<String> {
     let mut args = Vec::new();
     for cidr in REACHABLE_CIDRS {
         args.extend(["--allow-cidr".to_owned(), cidr.to_owned()]);
@@ -131,20 +140,11 @@ fn allow_list_args(resolvable: Option<&[HostName]>) -> Vec<String> {
 }
 
 /// The host patterns `resolvable` is given to `SmolVM` as.
-fn host_patterns(resolvable: Option<&[HostName]>) -> Vec<String> {
+fn host_patterns(resolvable: Option<&[String]>) -> Vec<String> {
     match resolvable {
         None => Vec::new(),
         Some([]) => vec![NO_NAME.to_owned()],
-        Some(names) => names
-            .iter()
-            .map(|host| {
-                if host.subdomains {
-                    format!("*.{}", host.name)
-                } else {
-                    host.name.clone()
-                }
-            })
-            .collect(),
+        Some(names) => names.to_vec(),
     }
 }
 
@@ -217,6 +217,7 @@ impl SmolvmBackend {
             exec_slots: Mutex::default(),
             pruning: Arc::default(),
             egress: None,
+            relays: Mutex::default(),
         }
     }
 
@@ -260,6 +261,7 @@ impl SmolvmBackend {
         if let Some(egress) = &self.egress {
             egress.forget(machine);
         }
+        self.relays.lock().unwrap().remove(machine);
     }
 
     fn exec_slots(&self, machine: &str) -> Arc<Semaphore> {
@@ -327,7 +329,7 @@ impl SmolvmBackend {
     /// Gives machine `id` the allow list it resolves `resolvable` under: a
     /// running machine follows it from its next lookup, a stopped one from
     /// its start.
-    async fn set_allow_list(&self, id: &str, resolvable: Option<&[HostName]>) -> Result<()> {
+    async fn set_allow_list(&self, id: &str, resolvable: Option<&[String]>) -> Result<()> {
         if self.egress.is_none() {
             return Ok(());
         }
@@ -437,12 +439,139 @@ impl SmolvmBackend {
     /// machine's name, under the cache directory [`Self::command`] gives it.
     #[cfg(unix)]
     fn port_forward_socket(&self, machine: &str) -> PathBuf {
+        self.machine_dir(machine).join("port-forward.sock")
+    }
+
+    /// The directory `SmolVM` keeps `machine`'s sockets in, named by a hash of
+    /// its name.
+    #[cfg(unix)]
+    fn machine_dir(&self, machine: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         let hash = hex::encode(&Sha256::digest(machine.as_bytes())[..8]);
-        self.smolvm_data_dir
-            .join("cache/smolvm/vms")
-            .join(hash)
-            .join("port-forward.sock")
+        self.smolvm_data_dir.join("cache/smolvm/vms").join(hash)
+    }
+
+    /// A connection to guest `port` of `vm` under mediated egress, where
+    /// `SmolVM` gives the machine no port forwarder: through the relay BLAST
+    /// runs in the VM ([`RELAY`]), which reaches the port on the guest's
+    /// loopback as the forwarder would. A relay that does not answer, killed
+    /// or never started, is started again once.
+    #[cfg(unix)]
+    async fn connect_relayed(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if RELAY.is_empty() {
+            bail!("this BLAST build has no Linux guest relay");
+        }
+        let mut fresh = false;
+        loop {
+            let host = self.relay_port(vm, fresh).await?;
+            let answered = async {
+                let mut stream =
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, host)).await?;
+                stream.write_all(format!("{port}\n").as_bytes()).await?;
+                let mut reply = Vec::new();
+                while !reply.ends_with(b"\n") && reply.len() < 16 {
+                    let byte = stream.read_u8().await?;
+                    reply.push(byte);
+                }
+                anyhow::Ok((stream, reply))
+            }
+            .await;
+            match answered {
+                // Refused, the relay has closed the stream, which its reader
+                // sees as nothing listening.
+                Ok((stream, reply)) if reply == b"ok\n" || reply == b"refused\n" => {
+                    return Ok(Box::new(stream));
+                }
+                _ if !fresh => fresh = true,
+                Ok((_, reply)) => bail!(
+                    "the VM's relay answered {:?}",
+                    String::from_utf8_lossy(&reply)
+                ),
+                Err(error) => return Err(error.context("reach the VM's relay")),
+            }
+        }
+    }
+
+    /// The loopback host port `vm`'s relay is published on: the one known
+    /// unless `fresh`, else that of the relay running in the VM, started first
+    /// if none answers there, published again.
+    #[cfg(unix)]
+    async fn relay_port(&self, vm: &VmHandle, fresh: bool) -> Result<u16> {
+        let slot = self
+            .relays
+            .lock()
+            .unwrap()
+            .entry(vm.id.clone())
+            .or_default()
+            .clone();
+        let mut known = slot.lock().await;
+        if let (Some(host), false) = (*known, fresh) {
+            return Ok(host);
+        }
+        let guest = self.start_relay(vm).await?;
+        let host = self.publish_port(&vm.id, guest).await?;
+        *known = Some(host);
+        drop(known);
+        Ok(host)
+    }
+
+    /// The guest port of the relay running in `vm`, copying it in and starting
+    /// it first when it is not there.
+    #[cfg(unix)]
+    async fn start_relay(&self, vm: &VmHandle) -> Result<u16> {
+        let detach = format!("{GUEST_RELAY} --detach {GUEST_RELAY}.port");
+        let mut out = self
+            .run(vm, Exec::internal(&detach, super::Stdout::Capture))
+            .await?;
+        if matches!(out.ended, Ended::Exited(126 | 127)) {
+            let local = self.smolvm_data_dir.join("blast-relay");
+            if !local.is_file() {
+                // Its own partial file, as another VM may be writing the
+                // relay out at the same time.
+                let partial = local.with_extension(format!("partial-{}", ulid::Ulid::new()));
+                tokio::fs::write(&partial, RELAY).await?;
+                tokio::fs::rename(&partial, &local).await?;
+            }
+            self.write_file(vm, GUEST_RELAY, &local, 0o755).await?;
+            out = self
+                .run(vm, Exec::internal(&detach, super::Stdout::Capture))
+                .await?;
+        }
+        if out.ended != Ended::Exited(0) {
+            bail!(
+                "start the VM's relay: {:?}: {}",
+                out.ended,
+                String::from_utf8_lossy(&out.stderr.bytes).trim()
+            );
+        }
+        String::from_utf8_lossy(&out.stdout.bytes)
+            .trim()
+            .parse()
+            .context("the VM's relay port")
+    }
+
+    /// Publishes guest `port` of `machine` on a free loopback host port, through
+    /// the machine's ports socket, and returns the host port.
+    #[cfg(unix)]
+    async fn publish_port(&self, machine: &str, port: u16) -> Result<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = self.machine_dir(machine).join("ports.sock");
+        let mut stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .with_context(|| format!("connect {}", socket.display()))?;
+        stream
+            .write_all(format!("allocate {port}\n").as_bytes())
+            .await?;
+        stream.shutdown().await?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        reply
+            .trim()
+            .strip_prefix("ok ")
+            .and_then(|mapping| mapping.split_once(':'))
+            .and_then(|(host, _)| host.parse().ok())
+            .with_context(|| format!("publish guest port {port}: {}", reply.trim()))
     }
 
     /// The `SmolVM` binary, pointed at this worker's data directory.
@@ -466,10 +595,10 @@ impl SmolvmBackend {
     }
 
     /// Writes registry credentials scoped to one image pull.
-    async fn write_scoped_registry_config(image: &str, auth: &RegistryAuth) -> Result<PathBuf> {
+    fn write_scoped_registry_config(image: &str, auth: &RegistryAuth) -> Result<PathBuf> {
         let registry = super::extract_registry(image);
         let dir = std::env::temp_dir().join(format!("blast-smolvm-auth-{}", ulid::Ulid::new()));
-        tokio::fs::create_dir_all(&dir).await?;
+        crate::durable::create_private_dir_all(&dir)?;
         let config_path = dir.join("config.toml");
         let contents = format!(
             "[images.registries.\"{}\"]\nusername = \"{}\"\npassword = \"{}\"\n",
@@ -477,7 +606,7 @@ impl SmolvmBackend {
             toml_escape(&auth.username),
             toml_escape(&auth.password),
         );
-        tokio::fs::write(&config_path, contents).await?;
+        crate::durable::write_private_atomic(&config_path, contents.as_bytes())?;
         Ok(config_path)
     }
 
@@ -509,7 +638,7 @@ impl VmBackend for SmolvmBackend {
         image: &str,
         resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let allow_list = allow_list_args(resolvable);
         let id = ulid::Ulid::new().to_string();
@@ -517,7 +646,7 @@ impl VmBackend for SmolvmBackend {
         let storage_gib = resources.disk_mib.div_ceil(1024).max(1).to_string();
 
         let cred_file = match registry_auth {
-            Some(auth) => Some(Self::write_scoped_registry_config(image, auth).await?),
+            Some(auth) => Some(Self::write_scoped_registry_config(image, auth)?),
             None => None,
         };
         // `machine create` only registers the config; for an `--image`
@@ -576,7 +705,7 @@ impl VmBackend for SmolvmBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let id = ulid::Ulid::new().to_string();
         let checkpoint_path = snap_dir.join("machine.smolcheckpoint");
@@ -814,7 +943,7 @@ impl VmBackend for SmolvmBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }
@@ -851,6 +980,9 @@ impl VmBackend for SmolvmBackend {
     #[cfg(unix)]
     async fn connect_port(&self, vm: &VmHandle, port: u16) -> Result<super::GuestStream> {
         use tokio::io::AsyncWriteExt;
+        if self.egress.is_some() {
+            return self.connect_relayed(vm, port).await;
+        }
         let socket = self.port_forward_socket(&vm.id);
         let mut stream = tokio::net::UnixStream::connect(&socket)
             .await
@@ -861,7 +993,7 @@ impl VmBackend for SmolvmBackend {
 
     /// Through the machine's allow list, which its network runtime follows
     /// from its next lookup.
-    async fn restrict_dns(&self, vm: &VmHandle, names: Option<&[HostName]>) -> Result<()> {
+    async fn restrict_dns(&self, vm: &VmHandle, names: Option<&[String]>) -> Result<()> {
         if self.egress.is_none() {
             return match names {
                 None => Ok(()),
@@ -881,6 +1013,41 @@ mod tests {
     use super::*;
     use crate::backend::{Ended, Stdout};
 
+    #[test]
+    fn the_embedded_relay_runs_in_a_linux_guest_of_the_hosts_architecture() {
+        assert_eq!(&super::RELAY[..4], b"\x7fELF");
+        let machine = u16::from_le_bytes(super::RELAY[18..20].try_into().unwrap());
+        let expected = match std::env::consts::ARCH {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            arch => panic!("unsupported guest architecture: {arch}"),
+        };
+        assert_eq!(machine, expected);
+    }
+
+    #[test]
+    fn scoped_registry_credentials_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = SmolvmBackend::write_scoped_registry_config(
+            "ubuntu:24.04",
+            &RegistryAuth {
+                username: "test".to_owned(),
+                password: "secret".to_owned(),
+            },
+        )
+        .unwrap();
+        let directory = path.parent().unwrap();
+        assert_eq!(
+            std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// The terminal wrapper under `session_leader` or not, with a `setsid`
     /// that says it ran: what the command printed. It runs in a Linux guest,
     /// where `/proc` says who leads a session.
@@ -889,9 +1056,17 @@ mod tests {
         use std::os::unix::{fs::PermissionsExt, process::CommandExt};
         let dir = tempfile::tempdir().unwrap();
         let setsid = dir.path().join("setsid");
-        std::fs::write(&setsid, "#!/bin/sh\nshift\nprintf via-setsid:\nexec \"$@\"\n").unwrap();
+        std::fs::write(
+            &setsid,
+            "#!/bin/sh\nshift\nprintf via-setsid:\nexec \"$@\"\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&setsid, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
         let mut command = std::process::Command::new("sh");
         command
             .args(["-c", super::CONTROLLING_TERMINAL, "sh", "echo", "ran"])
@@ -961,18 +1136,7 @@ mod tests {
     /// `SmolVM` stores another.
     #[test]
     fn a_machine_allows_what_it_stores_as_smolvm_stores_it() {
-        let names = [
-            HostName {
-                name: "api.example.com".into(),
-                subdomains: false,
-                depth: None,
-            },
-            HostName {
-                name: "example.org".into(),
-                subdomains: true,
-                depth: None,
-            },
-        ];
+        let names = ["api.example.com".to_owned(), "*.example.org".to_owned()];
         let stored = listed_with(Some(&["=api.example.com", "*.example.org"]), None);
         assert!(stored.allows(Some(&names)));
         assert!(!stored.allows(Some(&names[..1])));
@@ -1141,11 +1305,6 @@ mod tests {
     /// empty list still filters.
     #[test]
     fn resolvable_names_become_the_host_patterns_smolvm_takes() {
-        let name = |name: &str, subdomains| HostName {
-            name: name.into(),
-            subdomains,
-            depth: None,
-        };
         let patterns = |resolvable| {
             let args = allow_list_args(resolvable);
             let at: Vec<String> = args
@@ -1164,11 +1323,69 @@ mod tests {
         assert_eq!(patterns(None), Vec::<String>::new());
         assert_eq!(patterns(Some(&[])), vec!["nothing.invalid"]);
         assert_eq!(
-            patterns(Some(&[
-                name("api.example.com", false),
-                name("example.net", true)
-            ])),
+            patterns(Some(&["api.example.com".into(), "*.example.net".into()])),
             vec!["api.example.com", "*.example.net"]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod relay_tests {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn answers_ping(port: u16) -> bool {
+        let Ok(mut stream) = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        else {
+            return false;
+        };
+        let mut reply = [0; 5];
+        stream.write_all(b"ping\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
+            && &reply == b"pong\n"
+    }
+
+    /// Several first requests to a fresh VM each start the relay at once.
+    #[test]
+    fn relays_started_at_once_leave_a_port_file_naming_a_live_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("blast-relay");
+        std::fs::write(&exe, super::RELAY).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut failures = Vec::new();
+        for round in 0..20 {
+            let port_file = dir.path().join(format!("port-{round}"));
+            let detaches: Vec<_> = (0..4)
+                .map(|_| {
+                    let (exe, port_file) = (exe.clone(), port_file.clone());
+                    std::thread::spawn(move || {
+                        std::process::Command::new(exe)
+                            .arg("--detach")
+                            .arg(port_file)
+                            .output()
+                    })
+                })
+                .collect();
+            for detach in detaches {
+                let output = detach.join().unwrap().unwrap();
+                let printed = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u16>();
+                if !output.status.success() || !printed.is_ok_and(answers_ping) {
+                    failures.push(format!("round {round}: {output:?}"));
+                }
+            }
+            let named = std::fs::read_to_string(&port_file).unwrap_or_default();
+            if !named.trim().parse::<u16>().is_ok_and(answers_ping) {
+                failures.push(format!(
+                    "round {round}: the port file names no live relay: {named:?}"
+                ));
+            }
+        }
+        let _ = std::process::Command::new("pkill")
+            .arg("-f")
+            .arg(&exe)
+            .status();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

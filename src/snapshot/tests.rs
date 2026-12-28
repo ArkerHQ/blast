@@ -441,6 +441,25 @@ async fn the_unstored_flag_is_not_stored_with_the_snapshot() {
     assert!(!fs::try_exists(dir.join(UNSTORED_FILE)).await.unwrap());
 }
 
+#[tokio::test]
+async fn a_stored_snapshot_kept_locally_resumes_without_a_download() {
+    let (data, storage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = shared_store(data.path(), storage.path());
+    let dir = suspend_locally(&store, b"memory").await;
+    let generation = ulid::Ulid::new().to_string();
+    store.persist_generation("vm_a", &generation).await.unwrap();
+    store.select_generation("vm_a", &generation).await.unwrap();
+    store
+        .keep_local_generation("vm_a", &generation)
+        .await
+        .unwrap();
+    // Only the kept copy can serve the resume now.
+    fs::remove_dir_all(storage.path()).await.unwrap();
+
+    assert_eq!(store.ensure_local("vm_a").await.unwrap(), dir);
+    assert_eq!(fs::read(dir.join("memory.bin")).await.unwrap(), b"memory");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn forks_of_one_snapshot_share_its_pin_and_link_it_once() {

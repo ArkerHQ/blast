@@ -91,6 +91,7 @@ pub async fn connect(
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 > {
+    crate::config::validate_transport(url, "wss", "ws").context("tunnel url")?;
     let mut request = url.into_client_request().context("tunnel url")?;
     let headers = request.headers_mut();
     headers.insert(
@@ -106,9 +107,13 @@ pub async fn connect(
         Some(proxy) => {
             let uri = request.uri();
             let host = uri.host().context("tunnel url names no host")?.to_owned();
-            let port = uri
-                .port_u16()
-                .unwrap_or_else(|| if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+            let port = uri.port_u16().unwrap_or_else(|| {
+                if uri.scheme_str() == Some("wss") {
+                    443
+                } else {
+                    80
+                }
+            });
             let stream = super::proxy::connect(&proxy, &host, port).await?;
             tokio_tungstenite::client_async_tls(request, stream).await
         }

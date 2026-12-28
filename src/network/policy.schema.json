@@ -1,0 +1,388 @@
+{
+  "$defs": {
+    "Gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "allow_on_status"
+      ],
+      "description": "`action.gate` performs an outbound HTTP authorization check before opening the VM's matching connection. A response status in `allow_on_status` permits the connection and applies any sibling `rewrite`; any other status denies it. Timeouts and connection failures follow `deny_on_timeout`, which defaults to deny. `path`, header values, and string leaves of `body` support `$` substitution with the documented request variables. `host` is not substituted. Injected JSON values are escaped, and gate requests reject private, link-local, and internal destinations.",
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Target endpoint INCLUDING scheme, e.g. https://authz.example.com. Not interpolated."
+        },
+        "path": {
+          "type": "string",
+          "description": "Request path (interpolated). Default /."
+        },
+        "method": {
+          "type": "string",
+          "default": "GET",
+          "description": "HTTP method. Default GET."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers with interpolated values. Stored credentials are encrypted at rest and masked in policy responses."
+        },
+        "body": {
+          "description": "JSON request body; string leaves are interpolated and JSON-escaped. Absent = no body."
+        },
+        "allow_on_status": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535,
+            "format": "uint16"
+          },
+          "description": "HTTP status codes that mean ALLOW. Any other status denies. Must be non-empty."
+        },
+        "deny_on_timeout": {
+          "type": "boolean",
+          "default": true,
+          "description": "Verdict on timeout / connection failure: true = deny (fail-closed, default), false = allow (fail-open)."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "format": "uint64",
+          "description": "Max wall-clock for the gate call before it is abandoned (then deny_on_timeout applies). Default ~30000."
+        }
+      }
+    },
+    "PolicyAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "delete",
+            "suspend"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The object action: at least one of `rewrite` / `gate` / `suspend` must be present. The request is forwarded upstream (applying `rewrite` if present); a `gate` blocks it until an outbound HTTP check allows it; `suspend` suspends the VM until its response arrives. The three compose freely on one action.",
+          "properties": {
+            "rewrite": {
+              "$ref": "#/$defs/Rewrite"
+            },
+            "gate": {
+              "$ref": "#/$defs/Gate"
+            },
+            "suspend": {
+              "type": "boolean",
+              "description": "`outbound` only. `true` does what the `suspend` action does, alongside `rewrite` or `gate`: allows the request and suspends the VM until its response arrives."
+            },
+            "scaling": {
+              "$ref": "#/$defs/ScaleAction",
+              "deprecated": true,
+              "description": "Deprecated: use `suspend`. Not with `suspend`."
+            }
+          }
+        }
+      ],
+      "description": "allow / deny, `delete` (schedule rules), `suspend` (schedule and outbound rules: suspends the VM; on outbound, allows the request and suspends the VM until its response arrives), or an object with any combination of `rewrite`, `gate`, and `suspend` (at least one)."
+    },
+    "PolicyMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Match criteria: present fields are combined with AND; list items are combined with OR. `ips` and `hosts` are mutually exclusive, and inbound rules cannot use `hosts`. Port, IP, and host rules operate at the connection layer. Method, path, header, query parameter, and body rules operate at the request layer.",
+      "properties": {
+        "ports": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "description": "Single ports and/or inclusive [start, end] ranges, e.g. [80, 443, [1000, 2000]]. Absent = any port; an empty list is refused. Inbound rules other than `deny` require one or more individual ports, and inbound rules reject ranges.",
+          "items": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "format": "uint16"
+              },
+              {
+                "type": "array",
+                "description": "Inclusive [start, end] port range.",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "format": "uint16"
+                },
+                "minItems": 2,
+                "maxItems": 2
+              }
+            ]
+          }
+        },
+        "ips": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "IPs or CIDRs. Outbound rules match destination IPs; inbound rules match the caller source IP."
+        },
+        "hosts": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "`github.com` exact; `*.github.com` any subdomain. Matched by name on HTTP and TLS, by address otherwise. A `deny` also blocks other sites sharing its addresses."
+        },
+        "methods": {
+          "description": "HTTP methods matched by this rule.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "`/v1` exact; `/v1/*` everything below."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Header name \u2192 any-of values (names AND'd, a name's values OR'd). A value may use `${secret:NAME}`. On an inbound rule, `\"authorization\": [\"Bearer $arker_api_key\"]` or `\"x-api-key\": [\"$arker_api_key\"]` matches an API key of the VM's organization."
+        },
+        "query_params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Query parameter name \u2192 any-of values (names AND'd, a name's values OR'd). A value may use `${secret:NAME}`. On an inbound rule, parameters named `arker_*` are removed from a `GET` request's URL by a redirect that keeps them in a cookie, so the rest of a browsing session carries them without the URL showing them."
+        },
+        "body_contains": {
+          "description": "Substrings that must appear in the request body.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "vm_state": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "running"
+          ],
+          "description": "`inbound` only. The VM's state (`VmState`) when the request arrives: `idle` or `running`. A request a `deny` rule refuses because of `vm_state` receives `409 invalid_state` (requirement `running`); other refused requests receive `403`."
+        },
+        "via": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": [
+              "port",
+              "ssh",
+              "pty"
+            ]
+          },
+          "description": "`inbound` only. How the request reaches the VM: `port` to a guest port at its `.arker.app` hostname, `ssh` over SSH, `pty` by attaching a terminal (`GET /v1/vms/{id}/sessions/{sid}/pty`). Defaults to `[\"port\"]`. A way no rule names works as it does without rules; once a rule names it, the rules decide, and a request no rule matches is refused. A rule naming `ssh` or `pty` matches only on `ips`, `vm_state`, `connection_state` and, for `ssh` alone, `ssh_keys`, and is `allow` or `deny`. A region that does not yet pass an SSH caller's address on refuses `ips` on a rule naming `ssh`."
+        },
+        "org_ids": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "`inbound` only. The organizations whose VMs send the traffic, over the peer network. For now it may name only the VM's own organization, whose other VMs it then means; any other id is refused. A VM with an `allow` naming its organization in `org_ids` is on that network: interface `arker0` in the guest holds its address in `198.18.0.0/15`, kept for the VM's life, and the organization's other members reach it there from any host. A rule naming `org_ids` matches only on `ports` (TCP and UDP; ranges allowed; absent, every port), and is `allow` or `deny`; it opens nothing through `.arker.app`, SSH or terminals. ICMP between members and replies to the VM's own connections always pass; other traffic no such rule allows is dropped. Outbound rules do not govern it: a member reaches every member whose `org_ids` rules take its traffic, whatever its own outbound rules say. Traffic for an idle member wakes it. Linux VMs on Firecracker and Cloud Hypervisor only."
+        },
+        "ssh_keys": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "`inbound` only, on a rule whose `via` is `[\"ssh\"]`. SSH public keys in `authorized_keys` format (`ssh-ed25519 AAAA... comment`). The rule matches an SSH login with one of these keys, compared by key, not by comment. An `allow` lets the key log in; a `deny` refuses it. Without `ssh_keys`, a `deny` naming `ssh` matches every key, and an `allow` the keys the VM knows: its own unexpired `ssh_public_keys` and the keys any `allow` lists. Once a rule names `ssh`, organization SSH keys no longer log in to the VM. A `deny` of the key that also lists `open` in `connection_state` closes its open SSH connections. Certificates, `authorized_keys` options such as `from=` or `command=`, and `ssh-dss` keys are refused. The rule opens no port."
+        },
+        "connection_state": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": [
+              "new",
+              "open"
+            ]
+          },
+          "description": "`inbound` only. The requests the rule applies to: `new` ones as they arrive, and `open` ones already in progress on the VM, such as a WebSocket, a response still streaming, an SSH connection or an attached terminal, matched on the request that opened them. A request in progress meets only the rules listing `open`, by priority, each time the VM's policies are written: an `allow` keeps it, a `deny` closes it, and one no such rule matches stays open. Only an `allow` or a `deny` may list `open`. An idle keep-alive connection holds nothing, so its next request is `new`. Defaults to `[\"new\"]`."
+        }
+      }
+    },
+    "PolicyRule": {
+      "type": "object",
+      "required": [
+        "type",
+        "priority",
+        "action"
+      ],
+      "additionalProperties": false,
+      "description": "One network policy rule, keyed by its id in a policy's `rules`. `match` ANDs its present fields (absent \u21d2 catch-all). Rules are evaluated highest `priority` first, and the first rule that matches decides.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "outbound",
+            "inbound"
+          ],
+          "description": "Traffic direction: `outbound` controls connections initiated by the VM; `inbound` exposes a guest port. Unknown values are rejected."
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "format": "uint32",
+          "description": "Evaluation rank from 0 to 1000000: higher priorities are evaluated first. No two rules of a policy may share a priority. Leave gaps between priorities so a rule can later be ranked between two others."
+        },
+        "match": {
+          "$ref": "#/$defs/PolicyMatch"
+        },
+        "action": {
+          "$ref": "#/$defs/PolicyAction"
+        },
+        "auth": {
+          "description": "Deprecated: put the credential a request must carry in `match`. For inbound `allow` rules. `arker` requires an API key for the VM's organization, `open` requires none, and `{\"token\": ...}` accepts the token in the `arker_token` query parameter or cookie, or an API key. Omitted, the rule's `match` alone decides.",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "open",
+                "arker"
+              ]
+            },
+            {
+              "type": "object",
+              "required": [
+                "token"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "token": {
+                  "type": "string",
+                  "description": "The token, usually `${secret:NAME}`."
+                }
+              }
+            }
+          ],
+          "deprecated": true
+        },
+        "expires_at": {
+          "type": "string",
+          "description": "Inbound rules only. An RFC 3339 time in the future. After it, the rule no longer applies."
+        }
+      }
+    },
+    "Rewrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Mutate-and-forward. Host/path/header/body values support request-time `$`-token interpolation: `$domain`, `$path`, `$method`, `$vm_id`, `$body` (the request body as received, also `${\u2026}`-braced), `${header:NAME}` (the request's header NAME, on inbound rules), and `$$` for a literal `$`. Unknown/unresolved tokens pass through unchanged.",
+      "properties": {
+        "host": {
+          "description": "Replacement request host.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path inside the VM.",
+          "type": "string"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Merge-set these request headers (not replace-all)."
+        },
+        "remove_headers": {
+          "description": "Request header names to remove before forwarding.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_query_params": {
+          "description": "Query parameter names to remove from the URL before forwarding.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": "string",
+          "description": "Replace the request body entirely with this (interpolated) value; `$body` re-injects the original body. Absent = body forwarded unchanged."
+        }
+      }
+    },
+    "ScaleAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Scales the VM when the rule matches or fires. On an `outbound` rule `suspend` brackets the time the VM is blocked awaiting an upstream response; on an `inbound` rule it suspends the VM once a matched request has been answered. Outbound rules may be narrowed by request fields (`methods`/`paths`/`headers`/`body_contains`), for example to suspend only on `POST /v1/messages`, and compose with `rewrite` / `gate` siblings. For outbound, prefer a `match.hosts` scope: a host-less rule matches every flow it can see, which breaks certificate-pinning clients.",
+      "properties": {
+        "suspend": {
+          "type": "boolean",
+          "default": false,
+          "description": "Suspend the VM (snapshot and free CPU/RAM). On an `outbound` rule: while a matched upstream request is blocked, resuming when the response arrives. On an `inbound` rule (deprecated): once a matched request's response has been fully delivered and nothing else is in flight, so the next matched request starts it again. On an `outbound` rule, matched responses are delivered only once the upstream response is COMPLETE: a suspended VM has no running guest to receive bytes, so the proxy holds the whole body and hands it over at the end. Total latency is unchanged, but a response whose fragments are individually usable - an SSE token stream, for example - stops arriving incrementally, so a client rendering tokens as they arrive will see nothing until the response finishes. Enabling this is a deliberate trade of incremental delivery for the memory saving."
+        },
+        "wake": {
+          "type": "boolean",
+          "description": "Deprecated: put a rule matching `vm_state: \"idle\"` with action `deny` ahead of this one instead. Whether a matched inbound request may start an idle VM; absent allows it. `false` answers a request received while the VM is `idle` with `409 invalid_state` (requirement `running`); requests received while the VM is running are served normally. Not valid on outbound rules.",
+          "deprecated": true
+        }
+      }
+    }
+  }
+}

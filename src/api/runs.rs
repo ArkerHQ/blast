@@ -18,6 +18,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -90,6 +91,23 @@ fn persist_session(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(format!("persist session: {error}"))
 }
 
+/// Refuses a variable that would fail every run of the session: no process
+/// starts with a NUL in its environment. A name its shell cannot hold, such as
+/// `A-B`, is accepted: the shell may leave it out, and the run goes on.
+fn check_session_env(env: &HashMap<String, String>) -> Result<(), ApiError> {
+    let refused = env
+        .iter()
+        .filter(|(name, value)| name.contains('\0') || value.contains('\0'))
+        .map(|(name, _)| name)
+        .min();
+    refused.map_or(Ok(()), |name| {
+        Err(ApiError::bad_request_field(
+            &format!("env.{name}"),
+            format!("the session's shell cannot set {name:?}: it contains NUL"),
+        ))
+    })
+}
+
 pub async fn post_session(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
@@ -98,9 +116,11 @@ pub async fn post_session(
     let _mutation = begin_mutation(&s).await?;
     let _vm = lock_vm(&s, &vm_id).await;
     find_vm(&s, &vm_id).await?;
+    let env = req.env.unwrap_or_default();
+    check_session_env(&env)?;
     let session = s
         .store
-        .open_session(&vm_id, None, req.cwd, req.env.unwrap_or_default())
+        .open_session(&vm_id, None, req.cwd, env)
         .await
         .map_err(persist_session)?
         .ok_or_else(vm_not_found)?;
@@ -254,6 +274,10 @@ pub async fn post_run(
     handle_run(&s, &vm_id, req, idempotency).await
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the VM stays held until its run is recorded"
+)]
 pub async fn handle_run(
     s: &AppState,
     vm_id: &str,
@@ -279,7 +303,24 @@ pub async fn handle_run(
             return replay(s, run_id, run, digest, sync_window(&req)).await;
         }
     }
-    let session = run_session(s, &vm, &req).await?;
+    let run_id = start_run(s, vm_guard, &vm, command, &req, idempotency).await?;
+    let run = wait_for_end(&s.runs, &run_id, sync_window(&req)).await;
+    run_response(s, vm_id, run_id, run).await
+}
+
+/// Starts `command` on `vm` as a run of its own task and returns the run's id.
+/// The caller holds the lifecycle gate and `vm_guard`, the VM's lock, which is
+/// released once the run is recorded: a delete from then on sees the run.
+pub(super) async fn start_run(
+    s: &AppState,
+    vm_guard: OwnedMutexGuard<()>,
+    vm: &VmRecord,
+    command: String,
+    req: &RunRequest,
+    idempotency: Option<(String, String)>,
+) -> Result<String, ApiError> {
+    let vm_id = vm.vm_id.as_str();
+    let session = run_session(s, vm, req).await?;
 
     let busy = s.store.mark_busy(vm_id).await;
     let handle = match ensure_running_handle(s, vm_id).await {
@@ -347,9 +388,7 @@ pub async fn handle_run(
     // The command runs on its own task so the answer can return at the sync
     // window without ending it.
     tokio::spawn(task.run());
-
-    let run = wait_for_end(&s.runs, &run_id, sync_window(&req)).await;
-    run_response(s, vm_id, run_id, run).await
+    Ok(run_id)
 }
 
 fn sync_window(req: &RunRequest) -> Duration {

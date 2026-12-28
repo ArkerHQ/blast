@@ -11,6 +11,10 @@ spec:
       tolerations: null
       securityContext:
         seccompProfile: null
+      initContainers:
+        - name: network-key
+          image: blast-k3s-e2e:IMAGE
+          imagePullPolicy: Never
       containers:
         - name: blast
           image: blast-k3s-e2e:IMAGE

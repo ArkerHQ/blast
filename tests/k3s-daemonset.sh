@@ -49,6 +49,8 @@ kubectl --kubeconfig "$kubeconfig" -n "$namespace" create configmap blast-tools 
   --from-file=control-plane.py="$repo/tests/fake-control-plane.py"
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" create secret generic blast-pool \
   --from-literal=join-key=e2e --from-literal=local-api-token=e2e-api
+kubectl --kubeconfig "$kubeconfig" -n "$namespace" create secret generic blast-network-key \
+  --from-literal=network-key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
 kubectl --kubeconfig "$kubeconfig" -n "$namespace" apply -f - <<'EOF'
 apiVersion: v1

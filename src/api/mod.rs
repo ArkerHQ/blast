@@ -85,7 +85,7 @@ pub fn router_with(
         )
         .route(
             "/vms/:vm_id/policies",
-            get(unserved::network_policy).put(unserved::network_policy),
+            get(network::get_policies).put(network::put_policies),
         )
         .route(
             "/vms/:vm_id/network",
@@ -174,10 +174,6 @@ async fn run_to_its_end(req: Request, next: Next) -> Response {
 /// rather than left to a route-not-found.
 mod unserved {
     use super::error::ApiError;
-
-    pub async fn network_policy() -> ApiError {
-        ApiError::unsupported(Some("network_policy"), "network policies are not supported")
-    }
 
     pub async fn metrics() -> ApiError {
         ApiError::unsupported(Some("vm_metrics"), "VM metrics are not supported")

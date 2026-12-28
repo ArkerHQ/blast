@@ -344,7 +344,7 @@ async fn store_snapshot(app: &AppState, vm_id: &str, held: Option<VmHeld>) {
     let started = Instant::now();
     let stored = async {
         if resolve_pending(app, vm_id).await? == Some(PendingKind::Suspended) {
-            return Ok::<(), anyhow::Error>(());
+            return Ok::<_, anyhow::Error>(None);
         }
         let reservation = app.control_plane.reserve_snapshot(vm_id).await?;
         app.snapshots
@@ -374,21 +374,35 @@ async fn store_snapshot(app: &AppState, vm_id: &str, held: Option<VmHeld>) {
         }
         app.snapshots.mark_generation_uploaded(vm_id).await?;
         commit_generation(app, vm_id, &reservation).await?;
-        Ok::<(), anyhow::Error>(())
+        Ok(Some(reservation.snapshot_id))
     }
     .await;
     upload.end(app, vm_id);
     match stored {
-        Ok(()) => {
-            let released = app
-                .snapshots
-                .release_local_snapshot(vm_id)
-                .await
-                .map_err(|error| {
-                    warn!(vm_id, err = %format!("{error:#}"), "durable snapshot stored but local disk was not released");
-                    error
-                })
-                .is_ok();
+        Ok(generation) => {
+            // The local copy stays, so a resume here need not download it;
+            // disk pressure releases it (`reclaim_disk`).
+            let kept = match generation {
+                Some(generation) => app
+                    .snapshots
+                    .keep_local_generation(vm_id, &generation)
+                    .await
+                    .map_err(|error| {
+                        warn!(vm_id, err = %format!("{error:#}"), "keeping the stored snapshot's local copy failed");
+                    })
+                    .is_ok(),
+                None => false,
+            };
+            let released = !kept
+                && app
+                    .snapshots
+                    .release_local_snapshot(vm_id)
+                    .await
+                    .map_err(|error| {
+                        warn!(vm_id, err = %format!("{error:#}"), "durable snapshot stored but local disk was not released");
+                        error
+                    })
+                    .is_ok();
             app.store
                 .update(vm_id, |r| {
                     r.snapshot_stored = true;

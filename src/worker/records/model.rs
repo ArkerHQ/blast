@@ -77,6 +77,9 @@ pub struct Activity {
     /// The API key the action was asked for with.
     #[serde(default)]
     pub api_key_id: Option<String>,
+    /// What a fork was made from: its source VM's id, or the image it pulled.
+    #[serde(default)]
+    pub source_vm_id: Option<String>,
 }
 
 impl Activity {
@@ -109,6 +112,7 @@ impl Activity {
             session_id: None,
             run_type: None,
             api_key_id: None,
+            source_vm_id: None,
         }
     }
 
@@ -142,6 +146,7 @@ impl Activity {
             session_id: None,
             run_type: None,
             api_key_id: None,
+            source_vm_id: None,
         }
     }
 
@@ -210,6 +215,7 @@ impl Activity {
             session_id: None,
             run_type: None,
             api_key_id: run.api_key_id.clone(),
+            source_vm_id: None,
         }
     }
 }

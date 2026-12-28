@@ -1,0 +1,12 @@
+[package]
+name = "policy-match"
+version = "0.1.0"
+edition = "2021"
+description = "How a network policy's hosts and paths match a connection or request"
+license = "MIT"
+repository = "https://github.com/ArkerHQ/blast"
+
+[dependencies]
+percent-encoding = "2.3"
+serde = { version = "1", features = ["derive"] }
+url = "2.5"

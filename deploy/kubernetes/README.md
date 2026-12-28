@@ -24,12 +24,16 @@ Prepare each node before applying the manifest:
 
 5. Replace the control-plane endpoint, pool id, resources, and lifecycle
    values. The BLAST limits must leave capacity for Kubernetes and the host.
-6. Create the pool join secret and apply the manifest:
+6. Create the pool join secret and the pool's network key, then apply the
+   manifest. Every worker of a pool uses the same network key; see
+   `NETWORK-ENCRYPTION.md` for how to generate and keep it.
 
    ```sh
    kubectl -n blast-system create secret generic blast-pool \
      --from-literal=join-key='...' \
      --from-literal=local-api-token='...'
+   kubectl -n blast-system create secret generic blast-network-key \
+     --from-file=network-key=/path/to/pool-network.key
    kubectl apply -f deploy/kubernetes/daemonset.yaml
    ```
 

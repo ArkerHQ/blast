@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use super::{error::ApiError, handlers::*, runs::handle_run, types::ForkRequest};
 use crate::{
     backend::{Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle},
-    network::spec::HostName,
     snapshot::{SnapshotStore, Storage},
     store::{RunStore, Store, VmRecord, VmState},
     worker::{client::ControlPlane, records::Records},
@@ -41,7 +40,7 @@ impl VmBackend for SlowBackend {
         _image: &str,
         _resources: &Resources,
         _registry_auth: Option<&RegistryAuth>,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         Ok(VmHandle {
             id: ulid::Ulid::new().to_string(),
@@ -52,7 +51,7 @@ impl VmBackend for SlowBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         let forking = self.forking.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_forking.fetch_max(forking, Ordering::SeqCst);
@@ -70,6 +69,13 @@ impl VmBackend for SlowBackend {
         // its own; neither is a shell this backend has.
         if exec.command.contains(".stopped") {
             let mut out = RunOutput::cancelled();
+            out.ended = crate::backend::Ended::Exited(0);
+            return Ok(out);
+        }
+        // An image VM's working directory, asked for once it boots.
+        if exec.command.contains("pwd") {
+            let mut out = RunOutput::cancelled();
+            out.stdout.bytes = b"/root\n".to_vec();
             out.ended = crate::backend::Ended::Exited(0);
             return Ok(out);
         }
@@ -117,7 +123,7 @@ impl VmBackend for SlowBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }
@@ -683,6 +689,53 @@ async fn a_fork_its_caller_stopped_waiting_for_still_makes_its_vm() {
         .expect("the abandoned fork's VM never started");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_starts_its_command_once_as_a_background_run() {
+    use tower::ServiceExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let source = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let vm_id = ulid::Ulid::new().to_string();
+    let fork = || {
+        let request = axum::http::Request::post("/v1/fork")
+            .header("content-type", "application/json")
+            .header(VM_ID_HEADER, &vm_id)
+            .body(axum::body::Body::from(
+                serde_json::json!({ "source_vm_id": source, "command": "sleep infinity" })
+                    .to_string(),
+            ))
+            .unwrap();
+        super::router(s.clone(), None).oneshot(request)
+    };
+
+    // The command never ends, and the fork answers anyway.
+    let forked = tokio::time::timeout(Duration::from_secs(5), fork())
+        .await
+        .expect("the fork waited on its command")
+        .unwrap();
+    assert_eq!(forked.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(forked.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let vm: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(vm["state"], "running", "{vm}");
+    // The same VM forked again is refused, and starts nothing.
+    assert_eq!(
+        fork().await.unwrap().status(),
+        axum::http::StatusCode::CONFLICT
+    );
+
+    let runs = s.runs.of_vm(&vm_id).await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0].1;
+    assert_eq!(run.command, "sleep infinity");
+    assert_eq!(run.state, crate::store::RunState::Running);
+    let sessions = s.store.get(&vm_id).await.unwrap().sessions;
+    let session = &sessions[run.session_id.as_deref().unwrap()];
+    assert_eq!(session.session_idx, 0);
+}
+
 /// A running VM whose port 8080 answers the head of a response and then
 /// stalls, so its answer never ends on its own.
 async fn stalled_guest_port(s: &AppState, backend: &SlowBackend) -> String {
@@ -709,6 +762,7 @@ async fn stalled_guest_port(s: &AppState, backend: &SlowBackend) -> String {
 fn port_request(vm_id: &str) -> axum::extract::Request {
     axum::http::Request::builder()
         .uri(format!("/inbound/{vm_id}/8080/"))
+        .header("blast-caller", "owner")
         .body(axum::body::Body::empty())
         .unwrap()
 }
@@ -763,6 +817,64 @@ async fn a_drain_releases_a_vm_whose_answer_nobody_reads() {
     released(&s, &vm_id).await;
 }
 
+#[tokio::test]
+async fn only_the_tunnel_serves_vm_ingress() {
+    use tower::ServiceExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let s = app(dir.path(), backend.clone());
+    let vm_id = stalled_guest_port(&s, &backend).await;
+    let local = super::router(s.clone(), None)
+        .oneshot(port_request(&vm_id))
+        .await
+        .unwrap();
+    assert_eq!(local.status(), axum::http::StatusCode::NOT_FOUND);
+    assert!(!serving(&s, &vm_id).await);
+    let tunnel = super::tunnel_router(s)
+        .oneshot(port_request(&vm_id))
+        .await
+        .unwrap();
+    assert_eq!(tunnel.status(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_caller_no_control_plane_names_is_always_anonymous() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let s = app(dir.path(), backend.clone());
+    let vm_id = stalled_guest_port(&s, &backend).await;
+    let mut unnamed = port_request(&vm_id);
+    unnamed.headers_mut().remove("blast-caller");
+    let refused = super::inbound::relay(&s, unnamed).await.unwrap();
+    assert_eq!(refused.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert!(!serving(&s, &vm_id).await);
+    let network = serde_json::from_value(serde_json::json!({"rules": {"r": {
+        "type": "outbound", "priority": 1, "action": "deny"}}}))
+    .unwrap();
+    s.networks
+        .adopt(
+            &vm_id,
+            crate::network::VmNetwork {
+                network,
+                ..crate::network::VmNetwork::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut unnamed = port_request(&vm_id);
+    unnamed.headers_mut().remove("blast-caller");
+    let unnamed = super::inbound::relay(&s, unnamed).await.unwrap();
+    let mut owner = port_request(&vm_id);
+    owner
+        .headers_mut()
+        .insert("blast-caller", "owner".parse().unwrap());
+    let named = super::inbound::relay(&s, owner).await.unwrap();
+
+    assert_eq!(unnamed.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(named.status(), axum::http::StatusCode::OK);
+}
+
 /// What the decider answers a flow of the machine with `token` to `dst`.
 async fn decided(address: &str, token: &str, dst: &str) -> u8 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -803,10 +915,8 @@ async fn a_vms_flows_are_decided_by_the_rules_it_has_when_they_open() {
 
     let rules = |revision| {
         serde_json::from_value::<crate::network::Network>(serde_json::json!({
-            "egress": {
-                "default": "deny",
-                "rules": [{ "action": "allow", "cidrs": ["192.0.2.0/24"], "ports": [[443, 443]] }]
-            },
+            "rules": {"api": {"type": "outbound", "priority": 1,
+                "match": {"ips": ["192.0.2.0/24"], "ports": [443]}, "action": "allow"}},
             "revision": revision
         }))
         .unwrap()
@@ -873,6 +983,7 @@ async fn answered(client: &mut tokio::net::TcpStream, status: &str, body: &str) 
 }
 
 #[tokio::test]
+#[allow(clippy::literal_string_with_formatting_args)]
 async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     use tokio::io::AsyncWriteExt;
     // The upstream answers with the authorization it was sent, at an address
@@ -905,22 +1016,17 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     let s = app(dir.path(), Arc::default());
     let vm_id = add_source(&s, None).await;
     let network: crate::network::Network = serde_json::from_value(serde_json::json!({
-        "egress": {
-            "default": "deny",
-            "rules": [
-                { "action": "deny", "http": { "paths": [{ "path": "/blocked", "below": true }] } },
-                {
-                    "action": "allow",
-                    "hosts": [{ "name": "localhost" }],
-                    "http": {
-                        "methods": ["POST"],
-                        "set_headers": { "authorization": "Bearer injected" },
-                        "remove_headers": ["x-drop"]
-                    }
-                },
-                { "action": "allow", "hosts": [{ "name": "localhost" }] }
-            ]
-        }
+        "rules": {
+            "blocked": {"type": "outbound", "priority": 3,
+                "match": {"paths": ["/blocked", "/blocked/*"]}, "action": "deny"},
+            "key": {"type": "outbound", "priority": 2,
+                "match": {"hosts": ["localhost"], "methods": ["POST"]},
+                "action": {"rewrite": {"headers": {"authorization": "Bearer ${secret:KEY}"},
+                    "remove_headers": ["x-drop"]}}},
+            "localhost": {"type": "outbound", "priority": 1,
+                "match": {"hosts": ["localhost"]}, "action": "allow"}
+        },
+        "secrets": {"KEY": "injected"}
     }))
     .unwrap();
     s.networks
@@ -950,7 +1056,9 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
     ));
     answered(&mut client, "HTTP/1.1 200", "Bearer injected").await;
     client
-        .write_all(b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer guest\r\n\r\n")
+        .write_all(
+            b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer guest\r\n\r\n",
+        )
         .await
         .unwrap();
     answered(&mut client, "HTTP/1.1 200", "Bearer guest").await;
@@ -974,4 +1082,121 @@ async fn an_intercepted_request_is_decided_and_rewritten_by_the_rules() {
         crate::network::intercept::REFUSED_BODY,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_is_recorded_with_what_it_was_forked_from() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let source = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let fork = |request: ForkRequest| {
+        let s = s.clone();
+        async move { handle_fork(&s, None, request).await.unwrap().vm_id }
+    };
+
+    let of_vm = fork(ForkRequest {
+        source_vm_id: Some(source.clone()),
+        ..ForkRequest::default()
+    })
+    .await;
+    let of_image = fork(ForkRequest {
+        image: Some("alpine:3.20".into()),
+        ..ForkRequest::default()
+    })
+    .await;
+
+    assert!(s.records.flush(Duration::from_secs(5)).await);
+    let events = std::fs::read_to_string(data.path().join("control-plane/events.jsonl")).unwrap();
+    let source_of = |vm_id: &str| {
+        events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["action"] == "fork" && event["vm_id"] == vm_id)
+            .map(|event| event["source_vm_id"].clone())
+    };
+    assert_eq!(
+        source_of(&of_vm),
+        Some(serde_json::json!(source)),
+        "{events}"
+    );
+    assert_eq!(
+        source_of(&of_image),
+        Some(serde_json::json!("alpine:3.20")),
+        "{events}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_refuses_a_variable_no_run_could_start_with() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::default());
+    let vm_id = add_source(&s, None).await;
+    let open = |env: serde_json::Value| {
+        super::runs::post_session(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+            axum::Json(serde_json::from_value(serde_json::json!({ "env": env })).unwrap()),
+        )
+    };
+
+    for env in [
+        serde_json::json!({"A": "x\0y"}),
+        serde_json::json!({"A\0B": "x"}),
+    ] {
+        let refused = open(env.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{env}"
+        );
+    }
+    assert_eq!(
+        s.store.get(&vm_id).await.unwrap().client_sessions().count(),
+        0
+    );
+    assert!(open(serde_json::json!({"A-B": "x"})).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_network_may_not_name_a_secret_it_lacks() {
+    let data = tempfile::tempdir().unwrap();
+    let s = app(data.path(), Arc::new(SlowBackend::default()));
+    let vm_id = add_source(&s, Some(VmHandle { id: "src".into() })).await;
+    let network = |secrets: serde_json::Value| -> crate::network::Network {
+        serde_json::from_value(serde_json::json!({
+            "rules": {"r": {"type": "inbound", "priority": 1, "action": "allow",
+                "match": {"ports": [80], "headers": {"x-token": ["${secret:S}"]}}}},
+            "secrets": secrets,
+        }))
+        .unwrap()
+    };
+    let put = |network| {
+        super::network::put_network(
+            axum::extract::State(s.clone()),
+            axum::extract::Path(vm_id.clone()),
+            axum::http::HeaderMap::new(),
+            axum::Json(network),
+        )
+    };
+    let fork = |network| {
+        let request = ForkRequest {
+            source_vm_id: Some(vm_id.clone()),
+            network: Some(network),
+            ..ForkRequest::default()
+        };
+        handle_fork(&s, None, request)
+    };
+
+    let lacking = network(serde_json::json!({}));
+    for refused in [
+        put(lacking.clone()).await.unwrap_err(),
+        fork(lacking).await.unwrap_err(),
+    ] {
+        assert_eq!(refused.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+    assert!(s.networks.rules(&vm_id).await.rules.is_empty());
+
+    let holding = network(serde_json::json!({"S": "s"}));
+    assert!(put(holding.clone()).await.is_ok());
+    assert!(fork(holding).await.is_ok());
 }

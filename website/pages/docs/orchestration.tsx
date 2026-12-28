@@ -76,6 +76,15 @@ export default function OrchestrationPage() {
             Give every machine the same SmolVM build, so all report the same
             platform, and its own data directory.
           </li>
+          <li>
+            Give every machine the pool&apos;s network key at{" "}
+            <code>network_key_file</code>: a worker that joins a pool refuses
+            to start without one. See{" "}
+            <a href="https://github.com/ArkerHQ/blast/blob/main/NETWORK-ENCRYPTION.md">
+              NETWORK-ENCRYPTION.md
+            </a>{" "}
+            for the key format and how to migrate a pool.
+          </li>
         </ul>
         <p>
           If you&apos;re building a background coding agent platform that

@@ -1,4 +1,4 @@
-port = 7240                 # the local API listens on 0.0.0.0:<port>; set [api] token
+port = 7240                 # the local API listens on 127.0.0.1:<port>
 data_dir = "/var/lib/blast"  # also holds worker_id, this worker's identity in a pool, and
                              # snapshots/, the local copy of every suspended VM
 
@@ -7,7 +7,6 @@ kind = "smolvm"       # recommended: libkrun-based microVMs, real hardware-isola
 binary = "smolvm"     # memory snapshotting (fork/snapshot/restore) via fork_snapshot/resume.
                        # Bare "smolvm" resolves via PATH; use an absolute path if it isn't on it.
 # mediated_egress = true  # decide each VM's outbound connections by its network rules
-                          # (needs a SmolVM whose virtio-net machines keep their port forwarder)
 
 # [backend]
 # kind = "docker"     # uses Docker daemon on this host; snapshot is commit-based, not a
@@ -32,6 +31,10 @@ binary = "smolvm"     # memory snapshotting (fork/snapshot/restore) via fork_sna
 # token = "change-me"
 
 [worker]
+# Required when connected. Use the same private file contents on every host in
+# this pool. See NETWORK-ENCRYPTION.md for the key format and upgrade procedure.
+network_key_file = "/run/secrets/blast-network.key"
+# migrate_plaintext_network = false
 # Set these fields to join a remote pool. Without them, BLAST uses its embedded
 # local control plane.
 control_plane_endpoint = "https://control-plane.example.com"   # the pool's regional endpoint

@@ -19,7 +19,7 @@ use crate::{
     admission::CapacityError,
     backend::{Ended, Exec, Resources, Stdout, VmBackend, VmHandle},
     config::Config,
-    network::spec::HostName,
+    network::policy::Change,
     snapshot::{SnapshotStore, TransientSnapshot},
     store::{RunState, RunStore, Store, VmRecord, VmState},
     worker::records::{Activity, Records},
@@ -312,6 +312,7 @@ pub async fn vm_object(s: &AppState, rec: VmRecord) -> Vm {
             disk_mib: rec.resources.disk_mib,
         },
         network: VmNetwork::default(),
+        policies: s.networks.rules(&rec.vm_id).await.vm_policies(),
         pool_id: s.pool_id.clone(),
         vm_id: rec.vm_id,
     }
@@ -337,8 +338,9 @@ pub async fn post_fork(
     Json(mut body): Json<serde_json::Value>,
 ) -> ApiResult<Vm> {
     // Recorded without the registry credentials, which are used for one pull
-    // and kept nowhere, or the network rules, whose headers can hold secrets.
-    let withheld: Vec<_> = ["registry_auth", "network"]
+    // and kept nowhere, or the network rules and policy, which can hold
+    // secrets.
+    let withheld: Vec<_> = ["registry_auth", "network", "policies"]
         .into_iter()
         .filter_map(|name| {
             let value = body.as_object_mut()?.remove(name)?;
@@ -357,6 +359,7 @@ pub async fn post_fork(
         serde_json::from_value(body).map_err(|error| ApiError::bad_request(error.to_string()))?;
     req.recorded = Some(recorded);
     req.api_key_id = caller_key(&headers);
+    req.reading = super::network::match_reading(&headers)?;
     let vm_id = headers
         .get(VM_ID_HEADER)
         .map(|v| v.to_str().map(str::to_owned))
@@ -429,10 +432,9 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
             "durable VMs are not supported",
         ));
     }
-    if non_empty(&req.policies) {
-        return Err(ApiError::unsupported(
-            Some("network_policy"),
-            "network policies are not supported",
+    if non_empty(&req.policies) && req.network.is_some() {
+        return Err(ApiError::bad_request(
+            "a fork takes `policies` or `network`, not both",
         ));
     }
     if req.resources.as_ref().is_some_and(|r| non_empty(&r.vgpu)) {
@@ -460,6 +462,16 @@ fn check_fork_supported(s: &AppState, req: &ForkRequest) -> Result<(), ApiError>
         }
     }
     Ok(())
+}
+
+/// The change to its source's policy a fork asks for, if any.
+fn fork_policy_change(req: &ForkRequest) -> Result<Option<Change>, ApiError> {
+    req.policies
+        .as_ref()
+        .filter(|policies| !policies.is_null())
+        .map(Change::parse)
+        .transpose()
+        .map_err(super::network::policy_refusal)
 }
 
 /// The shape a fork gets: what it asks for, else its source's, else the
@@ -496,6 +508,10 @@ fn fork_resources(req: &ForkRequest, source: Option<&VmRecord>) -> Result<Resour
     }
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the new VM stays held until its command's run is recorded"
+)]
 pub async fn handle_fork(
     s: &AppState,
     vm_id: Option<String>,
@@ -505,11 +521,12 @@ pub async fn handle_fork(
     let _mutation = begin_mutation(s).await?;
     check_fork_supported(s, &req)?;
     check_fork_source(&req)?;
+    req.policy_change = fork_policy_change(&req)?;
     let vm_id = s
         .control_plane
         .allocate_vm_id(vm_id)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let _target_vm = lock_vm(s, &vm_id).await;
+    let target_vm = lock_vm(s, &vm_id).await;
     if s.store.get(&vm_id).await.is_some() {
         return Err(ApiError::already_exists(
             "vm",
@@ -601,13 +618,47 @@ pub async fn handle_fork(
     let record = s.store.get(&vm_id).await.unwrap_or(record);
     persist_recoverable_fork(s, &record, &handle).await?;
     persist_vm_record(&s.records, &record)?;
-    let mut forked = Activity::operation("fork", "completed", Some(record.vm_id.clone()));
+    record_fork(s, &record.vm_id, &req, source.as_ref());
+    let record = start_fork_command(s, target_vm, record, &req).await;
+    Ok(vm_object(s, record).await)
+}
+
+/// Starts the fork's `command`, if it names one, on its new VM as a background
+/// run on the default session. The fork still holds the lifecycle gate and
+/// `vm_guard`, so a drain or a delete finds the run. Never fails the fork,
+/// which already succeeded. Returns the VM as it is once the run started.
+async fn start_fork_command(
+    s: &AppState,
+    vm_guard: OwnedMutexGuard<()>,
+    record: VmRecord,
+    req: &ForkRequest,
+) -> VmRecord {
+    let Some(command) = req.command.clone().filter(|command| !command.is_empty()) else {
+        return record;
+    };
+    let run = RunRequest {
+        api_key_id: req.api_key_id.clone(),
+        ..RunRequest::default()
+    };
+    let started = super::runs::start_run(s, vm_guard, &record, command, &run, None).await;
+    if let Err(error) = started {
+        tracing::warn!(vm_id = %record.vm_id, err = ?error, "fork command not started");
+    }
+    s.store.get(&record.vm_id).await.unwrap_or(record)
+}
+
+/// The fork's activity: the VM it made, what it was made from, and the
+/// request as it arrived.
+fn record_fork(s: &AppState, vm_id: &str, req: &ForkRequest, source: Option<&VmRecord>) {
+    let mut forked = Activity::operation("fork", "completed", Some(vm_id.to_owned()));
     forked.request_body_content.clone_from(&req.recorded);
     forked.api_key_id.clone_from(&req.api_key_id);
+    forked.source_vm_id = source
+        .map(|source| source.vm_id.clone())
+        .or_else(|| req.image.clone());
     if let Err(error) = s.records.activity(forked) {
-        tracing::warn!(vm_id = %record.vm_id, err = %error, "persist fork activity failed");
+        tracing::warn!(vm_id, err = %error, "persist fork activity failed");
     }
-    Ok(vm_object(s, record).await)
 }
 
 /// The fork's machine, started under the network it is to have from its
@@ -620,14 +671,20 @@ async fn fork_with_network(
     arrived: Instant,
     resources: &Resources,
 ) -> Result<VmHandle, ApiError> {
-    super::network::before_fork(
-        s,
-        vm_id,
-        source.as_ref().map(|(src, _)| src.vm_id.as_str()),
-        req.network.take(),
-    )
-    .await?;
-    let resolvable = s.networks.rules(vm_id).await.egress.resolvable;
+    let source_vm_id = source.as_ref().map(|(src, _)| src.vm_id.as_str());
+    if let Some(network) = &req.network {
+        super::network::check_fork_network(s, source_vm_id, network).await?;
+    } else {
+        req.network = super::network::fork_policy_network(
+            s,
+            source_vm_id,
+            req.policy_change.take(),
+            req.reading,
+        )
+        .await?;
+    }
+    super::network::before_fork(s, vm_id, source_vm_id, req.network.take()).await?;
+    let resolvable = s.networks.rules(vm_id).await.resolvable;
     let forked =
         resolve_fork_handle(s, req, source, arrived, resources, resolvable.as_deref()).await;
     if forked.is_err() {
@@ -816,7 +873,7 @@ async fn resolve_fork_handle(
     source: Option<(&VmRecord, OwnedMutexGuard<()>)>,
     arrived: Instant,
     resources: &Resources,
-    resolvable: Option<&[HostName]>,
+    resolvable: Option<&[String]>,
 ) -> Result<VmHandle, ApiError> {
     let Some((src, source_guard)) = source else {
         let image = req.image.as_deref().unwrap_or_default();
@@ -958,18 +1015,35 @@ async fn end_active_runs(s: &AppState, vm_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// A VM is as it was forked: nothing about it can be changed in place.
+/// A VM's network policy can be changed in place; nothing else about it can.
 pub async fn patch_vm(
     State(s): State<AppState>,
     Path(vm_id): Path<String>,
+    headers: HeaderMap,
     Json(patch): Json<serde_json::Value>,
 ) -> ApiResult<Vm> {
     find_vm(&s, &vm_id).await?;
-    Err(if patch.get("resources").is_some_and(|r| !r.is_null()) {
-        ApiError::unsupported(Some("resize"), "resizing a VM is not supported")
-    } else {
-        ApiError::unsupported(Some("vm_update"), "updating a VM is not supported")
-    })
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("the update must be an object"))?;
+    if fields.get("resources").is_some_and(|r| !r.is_null()) {
+        return Err(ApiError::unsupported(
+            Some("resize"),
+            "resizing a VM is not supported",
+        ));
+    }
+    if fields.keys().any(|name| name != "policies") {
+        return Err(ApiError::unsupported(
+            Some("vm_update"),
+            "only a VM's `policies` can be updated",
+        ));
+    }
+    if let Some(policies) = fields.get("policies").filter(|p| !p.is_null()) {
+        let change = Change::parse(policies).map_err(super::network::policy_refusal)?;
+        let reading = super::network::match_reading(&headers)?;
+        super::network::change_policy(&s, &vm_id, &change, reading).await?;
+    }
+    Ok(Json(vm_object(&s, find_vm(&s, &vm_id).await?).await))
 }
 
 pub async fn list_vms(State(s): State<AppState>) -> ApiResult<ListVmsResponse> {
@@ -1046,6 +1120,10 @@ pub async fn commit_claim(
     let record = record_from_manifest(&s, manifest)
         .await?
         .ok_or_else(|| ApiError::unavailable("claimed VM has no snapshot"))?;
+    s.networks
+        .restore_portable(&s.snapshots.snap_dir(&vm_id), &vm_id)
+        .await
+        .map_err(|error| ApiError::unavailable(format!("restore claimed VM network: {error}")))?;
     s.store.insert(record.clone()).await;
     let portable = s
         .snapshots
@@ -1061,10 +1139,6 @@ pub async fn commit_claim(
                 ApiError::unavailable(format!("restore claimed VM state: {error:#}"))
             })?;
     }
-    s.networks
-        .restore_portable(&s.snapshots.snap_dir(&vm_id), &vm_id)
-        .await
-        .map_err(|error| ApiError::unavailable(format!("restore claimed VM network: {error}")))?;
     persist_vm_record(&s.records, &record)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1239,7 +1313,7 @@ pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle
                 .check_backend_tag(vm_id, s.backend.kind())
                 .await?;
             admit().await?;
-            let names = s.networks.rules(vm_id).await.egress.resolvable;
+            let names = s.networks.rules(vm_id).await.resolvable;
             match s
                 .backend
                 .resume(&snap, &vm.resources, names.as_deref())

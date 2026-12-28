@@ -54,9 +54,7 @@ pub enum BackendConfig {
         #[serde(default = "default_smolvm_binary")]
         binary: PathBuf,
         /// Start every machine with mediated egress, so its outbound
-        /// connections are decided by its network rules. It needs a `SmolVM`
-        /// whose virtio-net machines keep their port forwarder, or requests
-        /// to servers on a guest's loopback cannot reach them.
+        /// connections are decided by its network rules.
         #[serde(default)]
         mediated_egress: bool,
     },
@@ -92,6 +90,11 @@ pub struct WorkerConfig {
     /// The pool's join key (scope `pool:<uuid>:join`).
     pub api_key: Option<String>,
     pub pool_id: Option<String>,
+    /// A private pool-wide network encryption key, outside worker storage.
+    pub network_key_file: Option<PathBuf>,
+    /// Temporarily accept and seal legacy network documents.
+    #[serde(default)]
+    pub migrate_plaintext_network: bool,
     /// Optional compatibility suffix (for example a required CPU baseline).
     /// BLAST always prefixes it with snapshot ABI, backend, host OS and ISA.
     pub platform: Option<String>,
@@ -115,6 +118,8 @@ impl Default for WorkerConfig {
             control_plane_endpoint: None,
             api_key: None,
             pool_id: None,
+            network_key_file: None,
+            migrate_plaintext_network: false,
             platform: None,
             drain_timeout_secs: default_drain_timeout_secs(),
             storage_dir: None,
@@ -140,6 +145,7 @@ impl WorkerConfig {
         let (Some(api_key), Some(pool_id)) = (&self.api_key, &self.pool_id) else {
             anyhow::bail!("[worker] control_plane_endpoint requires api_key and pool_id");
         };
+        validate_transport(endpoint, "https", "http")?;
         Ok(Some(RemoteConfig {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             api_key: api_key.clone(),
@@ -147,6 +153,25 @@ impl WorkerConfig {
             drain_timeout_secs: self.drain_timeout_secs,
         }))
     }
+}
+
+/// Plaintext is allowed only for a service on the same host.
+pub fn validate_transport(value: &str, secure: &str, local: &str) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(value)?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.host().is_none()
+        || !(url.scheme() == secure || (url.scheme() == local && loopback))
+    {
+        anyhow::bail!("endpoint must use {secure}, or {local} on loopback");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -251,6 +276,12 @@ impl Config {
         // relative path does not mean the same place (the XDG variables
         // SmolVM reads are ignored unless absolute).
         cfg.data_dir = std::path::absolute(&cfg.data_dir)?;
+        if let BackendConfig::Hypeman { endpoint, .. } = &cfg.backend {
+            validate_transport(endpoint, "https", "http")?;
+        }
+        if let Some(endpoint) = &cfg.worker.object_storage_endpoint {
+            validate_transport(endpoint, "https", "http")?;
+        }
         Ok(cfg)
     }
 
@@ -288,6 +319,32 @@ mod tests {
         let path = dir.path().join("blast.toml");
         std::fs::write(&path, toml)?;
         Config::load(Some(&path))
+    }
+
+    #[test]
+    fn transport_requires_encryption_off_loopback() {
+        for (url, secure, local) in [
+            ("https://example.com", "https", "http"),
+            ("http://127.0.0.1:8080", "https", "http"),
+            ("ws://[::1]:8080", "wss", "ws"),
+        ] {
+            assert!(
+                super::validate_transport(url, secure, local).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://example.com",
+            "http://localhost.example.com",
+            "https://user:pass@example.com",
+            "ftp://localhost",
+        ] {
+            assert!(
+                super::validate_transport(url, "https", "http").is_err(),
+                "{url}"
+            );
+        }
+        assert!(super::validate_transport("ws://example.com", "wss", "ws").is_err());
     }
 
     #[test]

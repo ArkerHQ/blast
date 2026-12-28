@@ -6,7 +6,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use tokio::process::Command;
 
 use super::{Exec, RegistryAuth, Resources, RunOutput, VmBackend, VmHandle};
-use crate::network::spec::HostName;
 
 pub struct DockerBackend;
 
@@ -49,9 +48,11 @@ impl DockerBackend {
         let config = serde_json::json!({ "auths": { key: { "auth": auth_b64 } } });
 
         let dir = std::env::temp_dir().join(format!("blast-docker-auth-{}", ulid::Ulid::new()));
-        tokio::fs::create_dir_all(&dir).await?;
-        let write_result =
-            tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&config)?).await;
+        crate::durable::create_private_dir_all(&dir)?;
+        let write_result = crate::durable::write_private_atomic(
+            &dir.join("config.json"),
+            &serde_json::to_vec(&config)?,
+        );
 
         let pull_result = match write_result {
             Ok(()) => Command::new("docker")
@@ -87,7 +88,7 @@ impl VmBackend for DockerBackend {
         image: &str,
         _resources: &Resources,
         registry_auth: Option<&RegistryAuth>,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         if let Some(auth) = registry_auth {
             Self::pull_with_auth(image, auth).await?;
@@ -108,7 +109,7 @@ impl VmBackend for DockerBackend {
         &self,
         snap_dir: &Path,
         _resources: &Resources,
-        _resolvable: Option<&[HostName]>,
+        _resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         // Restore from a tar.gz snapshot written by snapshot() or suspend().
         let snap = snap_dir.join("container.tar.gz");
@@ -292,7 +293,7 @@ impl VmBackend for DockerBackend {
         &self,
         snap_dir: &Path,
         resources: &Resources,
-        resolvable: Option<&[HostName]>,
+        resolvable: Option<&[String]>,
     ) -> Result<VmHandle> {
         self.fork_snapshot(snap_dir, resources, resolvable).await
     }

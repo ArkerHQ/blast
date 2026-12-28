@@ -113,7 +113,10 @@ async fn backend_and_snapshots(cfg: &mut Config, remote: bool) -> Result<Backend
             let backend = SmolvmBackend::new(binary.clone(), cfg.data_dir.clone());
             // SmolVM decides a machine's flows on a host decider on Linux
             // and macOS only.
-            if *mediated_egress && cfg!(unix) {
+            if *mediated_egress && !cfg!(unix) {
+                anyhow::bail!("mediated egress requires a Linux or macOS build");
+            }
+            if *mediated_egress {
                 let (binding, listener) = network::decider::EgressBinding::bind(&cfg.data_dir)?;
                 egress = Some((binding.clone(), listener));
                 Arc::new(backend.with_egress(binding))
@@ -177,6 +180,12 @@ async fn restore_state(state: &AppState) -> Result<()> {
             .await
             .map_err(|error| anyhow::anyhow!("restore owned VM: {error:?}"))?;
         if let Some(record) = restored {
+            if state.networks.encrypted() && state.networks.get(&record.vm_id).await.is_none() {
+                anyhow::bail!("missing local network for owned VM {}", record.vm_id);
+            }
+            state
+                .networks
+                .check_snapshot(&state.snapshots.snap_dir(&record.vm_id), &record.vm_id)?;
             state.store.insert(record).await;
         }
     }
@@ -254,7 +263,7 @@ async fn build_state(
     let (backend, snapshots, egress) = backend_and_snapshots(cfg, remote.is_some()).await?;
     let (egress, decider) = egress.unzip();
     let mut state = AppState {
-        networks: network::Networks::durable(&cfg.data_dir)?,
+        networks: network::Networks::configured(&cfg.data_dir, &cfg.worker)?,
         egress,
         resolver: network::decider::Resolver::default(),
         store: Store::durable(&cfg.data_dir, backend.vm_memory_overhead_mib())?,
@@ -314,8 +323,7 @@ async fn serve(cli: &Cli) -> Result<Served> {
         return Ok(Served::Stopped);
     }
 
-    tokio::fs::create_dir_all(&cfg.data_dir)
-        .await
+    durable::create_private_dir_all(&cfg.data_dir)
         .with_context(|| format!("create data_dir {}", cfg.data_dir.display()))?;
     let process_lock = if remote.is_some() {
         worker::lock_connected_membership(&cfg.data_dir)?
@@ -376,11 +384,7 @@ async fn serve(cli: &Cli) -> Result<Served> {
     }
     .layer(tower_http::trace::TraceLayer::new_for_http());
 
-    let host = if remote.is_some() {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
+    let host = "127.0.0.1";
     let addr = format!("{host}:{}", cfg.port);
     let listener = TcpListener::bind(&addr)
         .await

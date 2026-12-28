@@ -13,6 +13,7 @@ data:
     [worker]
     control_plane_endpoint = "http://blast-control-plane:8080"
     pool_id = "00000000-0000-0000-0000-000000000001"
+    network_key_file = "/run/blast-network/key"
     storage_dir = "/var/lib/blast/durable"
     drain_timeout_secs = 20
     [resources]
