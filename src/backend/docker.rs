@@ -79,6 +79,43 @@ impl DockerBackend {
         }
         Ok(())
     }
+
+    /// Writes the image `tag`, compressed, to `archive`.
+    async fn save_image(tag: &str, archive: &Path) -> Result<()> {
+        // `docker save` pipes straight into `gzip`, with no shell between
+        // them, so neither the tag nor the path is parsed as shell syntax.
+        let mut save = Command::new("docker")
+            .args(["save", tag])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let image: Stdio = save
+            .stdout
+            .take()
+            .context("docker save has no stdout")?
+            .try_into()?;
+        let gzip = Command::new("gzip")
+            .stdin(image)
+            .stdout(std::fs::File::create(archive)?)
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Wait on both at once, so docker save's stderr is read while gzip
+        // runs and a full stderr pipe cannot stall the pipeline.
+        let (zipped, saved) = tokio::join!(gzip.wait_with_output(), save.wait_with_output());
+        let (zipped, saved) = (zipped?, saved?);
+        // gzip first: when it stops early, docker save fails too, on a closed
+        // pipe, and only gzip knows why.
+        for (program, out) in [("gzip", zipped), ("docker save", saved)] {
+            if !out.status.success() {
+                bail!(
+                    "{program} failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -243,44 +280,19 @@ impl VmBackend for DockerBackend {
         // Replace, never rewrite, the previous snapshot: a fork may still be
         // reading it.
         let partial = snap_dir.join("container.tar.gz.partial");
-        // `docker save` pipes straight into `gzip`, with no shell between
-        // them, so neither the tag nor the path is parsed as shell syntax.
-        let mut save = Command::new("docker")
-            .args(["save", &snap_tag])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let image: Stdio = save
-            .stdout
-            .take()
-            .context("docker save has no stdout")?
-            .try_into()?;
-        let archive = std::fs::File::create(&partial)?;
-        let gzip = Command::new("gzip")
-            .stdin(image)
-            .stdout(archive)
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // Wait on both at once, so docker save's stderr is read while gzip
-        // runs and a full stderr pipe cannot stall the pipeline.
-        let (zipped, saved) = tokio::join!(gzip.wait_with_output(), save.wait_with_output());
-        let (zipped, saved) = (zipped?, saved?);
-        if !saved.status.success() {
-            bail!(
-                "docker save failed: {}",
-                String::from_utf8_lossy(&saved.stderr)
-            );
-        }
-        if !zipped.status.success() {
-            bail!("gzip failed: {}", String::from_utf8_lossy(&zipped.stderr));
-        }
-        tokio::fs::rename(&partial, snap_dir.join("container.tar.gz")).await?;
+        let saved = Self::save_image(&snap_tag, &partial).await;
         // Remove the named image to avoid accumulation.
         Command::new("docker")
             .args(["rmi", "-f", &snap_tag])
             .output()
             .await
             .ok();
+        if saved.is_err() {
+            // A full disk is one reason a save fails: give its space back.
+            tokio::fs::remove_file(&partial).await.ok();
+        }
+        saved?;
+        tokio::fs::rename(&partial, snap_dir.join("container.tar.gz")).await?;
         Ok(())
     }
 
