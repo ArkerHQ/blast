@@ -42,7 +42,7 @@ struct PressureThresholds {
 /// Suspended, and never receives the Paused accounting discount. It does so
 /// when a pausing backend would (`pause_ttl` then `suspend_ttl` of idleness),
 /// so an idle VM costs a full restore no sooner on one backend than another;
-/// pressure still parks it at once.
+/// pressure parks it as soon as it has served for a few seconds.
 ///
 /// A VM with an active session is never paused or suspended. Resource
 /// accounting changes only after its backend transition succeeds.
@@ -523,7 +523,10 @@ async fn pause_one_running_eager(app: &AppState) {
         let Some(held) = crate::api::handlers::try_lock_vm(app, &vm.vm_id) else {
             continue;
         };
-        let Some(current) = app.store.get(&vm.vm_id).await else {
+        let current = app.store.get(&vm.vm_id).await;
+        // A pause costs next to nothing, so it need not wait.
+        let Some(current) = current.filter(|vm| app.backend.supports_pause() || vm.is_settled())
+        else {
             continue;
         };
         if current.state == VmState::Running {
@@ -551,7 +554,8 @@ async fn reclaim_memory(app: &AppState) {
         let Some(held) = crate::api::handlers::try_lock_vm(app, &vm.vm_id) else {
             continue;
         };
-        let Some(mut current) = app.store.get(&vm.vm_id).await else {
+        let current = app.store.get(&vm.vm_id).await;
+        let Some(mut current) = current.filter(VmRecord::is_settled) else {
             continue;
         };
         let mut held = Some(held);
@@ -586,7 +590,8 @@ async fn reclaim_disk(app: &AppState) {
         let Some(held) = crate::api::handlers::try_lock_vm(app, &vm.vm_id) else {
             continue;
         };
-        let Some(mut current) = app.store.get(&vm.vm_id).await else {
+        let current = app.store.get(&vm.vm_id).await;
+        let Some(mut current) = current.filter(VmRecord::is_settled) else {
             continue;
         };
         let mut held = Some(held);

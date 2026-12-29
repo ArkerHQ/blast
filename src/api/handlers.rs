@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use axum::{
     extract::{Path, Query, State},
@@ -50,7 +51,7 @@ pub struct AppState {
     /// Cancelled when a drain begins, ending the requests to VMs' ports in
     /// flight, which nothing else ends: an open WebSocket would hold its VM
     /// up for good.
-    pub serving_ends: tokio_util::sync::CancellationToken,
+    pub serving_ends: CancellationToken,
     /// Serializes the start of mutations with the leave/stop quiescence
     /// barrier. Requests that began before draining finish under a read lock;
     /// the barrier takes the write lock before inspecting VM state.
@@ -553,34 +554,42 @@ pub async fn handle_fork(
     record.parent_vm_id = source.as_ref().map(|src| src.vm_id.clone());
     record.workdir = source.as_ref().and_then(|src| src.workdir.clone());
 
-    // Local admission control: a fork must fit in the declared pool, waiting
-    // for headroom up to the queueing window. No pool means unlimited.
-    let queue_secs = req
-        .queueing_timeout
-        .unwrap_or_else(|| s.config.admission_queue_secs());
-    let pool =
-        crate::admission::acquire_for_fork(&s.store, &s.total_resources, queue_secs, &record)
-            .await?;
-
-    let forked = fork_with_network(
+    // Settled before the wait for room, so that the source is free meanwhile:
+    // it may be the one idle VM whose room this fork can have.
+    let pinned = settle_fork(
         s,
         &vm_id,
         &mut req,
         source.as_ref().zip(source_guard),
         arrived,
-        &record.resources,
     )
+    .await?;
+
+    // Local admission control: a fork must fit in the declared pool, waiting
+    // for headroom up to the queueing window. No pool means unlimited.
+    let queue_secs = req
+        .queueing_timeout
+        .unwrap_or_else(|| s.config.admission_queue_secs());
+    let started = async {
+        let pool =
+            crate::admission::acquire_for_fork(&s.store, &s.total_resources, queue_secs, &record)
+                .await?;
+        let started = start_fork(s, &vm_id, &req, pinned, &record.resources).await;
+        if started.is_err() {
+            crate::admission::release_failed_fork(&s.store, &vm_id, pool.as_ref()).await;
+        }
+        started
+    }
     .await;
-    let handle = match forked {
+    let handle = match started {
         Ok(h) => h,
         Err(e) => {
-            crate::admission::release_failed_fork(&s.store, &vm_id, pool.as_ref()).await;
+            forget_fork_network(s, &vm_id).await;
             return Err(e);
         }
     };
-    record.handle = Some(handle.clone());
     // The VM begins now: a fork that took a minute has not left it idle for one.
-    record.last_active = Instant::now();
+    record.go_live(handle.clone());
     match &source {
         None => record.workdir = image_workdir(s, &handle).await,
         // Being forked is activity of the source.
@@ -592,18 +601,8 @@ pub async fn handle_fork(
         }
     }
 
-    if pool.is_some() {
-        // Promote the `Pending` placeholder reserved above.
-        s.store
-            .update(&vm_id, |r| {
-                r.state = VmState::Running;
-                r.handle = Some(handle.clone());
-                r.workdir.clone_from(&record.workdir);
-            })
-            .await;
-    } else {
-        s.store.insert(record.clone()).await;
-    }
+    // In place of the `Pending` placeholder admission reserved, if any.
+    s.store.insert(record.clone()).await;
     let prepared = match seed_sessions(s, &vm_id, source.as_ref()).await {
         Ok(()) => super::network::after_fork(s, &vm_id, &handle).await,
         Err(error) => Err(ApiError::internal(format!("persist sessions: {error}"))),
@@ -661,16 +660,22 @@ fn record_fork(s: &AppState, vm_id: &str, req: &ForkRequest, source: Option<&VmR
     }
 }
 
-/// The fork's machine, started under the network it is to have from its
-/// first flow on.
-async fn fork_with_network(
+/// The source snapshot a fork starts from.
+struct PinnedSource {
+    snapshot: Arc<TransientSnapshot>,
+    /// The source's lock, where the snapshot is no copy of the whole VM.
+    _held: Option<OwnedMutexGuard<()>>,
+}
+
+/// Settles what the fork is made of: the network it is to have from its first
+/// flow on, and its source's snapshot, `None` for a fork of an image.
+async fn settle_fork(
     s: &AppState,
     vm_id: &str,
     req: &mut ForkRequest,
     source: Option<(&VmRecord, OwnedMutexGuard<()>)>,
     arrived: Instant,
-    resources: &Resources,
-) -> Result<VmHandle, ApiError> {
+) -> Result<Option<PinnedSource>, ApiError> {
     let source_vm_id = source.as_ref().map(|(src, _)| src.vm_id.as_str());
     if let Some(network) = &req.network {
         super::network::check_fork_network(s, source_vm_id, network).await?;
@@ -684,13 +689,21 @@ async fn fork_with_network(
         .await?;
     }
     super::network::before_fork(s, vm_id, source_vm_id, req.network.take()).await?;
-    let resolvable = s.networks.rules(vm_id).await.resolvable;
-    let forked =
-        resolve_fork_handle(s, req, source, arrived, resources, resolvable.as_deref()).await;
-    if forked.is_err() {
-        forget_fork_network(s, vm_id).await;
+    let Some((src, guard)) = source else {
+        return Ok(None);
+    };
+    match pin_source_snapshot(s, src, arrived).await {
+        // A portable snapshot holds the whole VM, so forking from the pinned
+        // copy needs nothing more of the source.
+        Ok(snapshot) => Ok(Some(PinnedSource {
+            snapshot,
+            _held: (!s.backend.snapshots_are_portable()).then_some(guard),
+        })),
+        Err(error) => {
+            forget_fork_network(s, vm_id).await;
+            Err(error)
+        }
     }
-    forked
 }
 
 async fn forget_fork_network(s: &AppState, vm_id: &str) {
@@ -864,22 +877,26 @@ fn source_not_found() -> ApiError {
     ApiError::not_found("vm")
 }
 
-/// Resolves a fork to a live backend handle: booting fresh from an OCI
-/// image, or snapshotting the source and forking from that. The source's
-/// lock is held only until its snapshot is pinned.
-async fn resolve_fork_handle(
+/// Starts a fork's machine: fresh from an OCI image, or from its source's
+/// pinned snapshot.
+async fn start_fork(
     s: &AppState,
+    vm_id: &str,
     req: &ForkRequest,
-    source: Option<(&VmRecord, OwnedMutexGuard<()>)>,
-    arrived: Instant,
+    pinned: Option<PinnedSource>,
     resources: &Resources,
-    resolvable: Option<&[String]>,
 ) -> Result<VmHandle, ApiError> {
-    let Some((src, source_guard)) = source else {
+    let names = s.networks.rules(vm_id).await.resolvable;
+    let Some(source) = pinned else {
         let image = req.image.as_deref().unwrap_or_default();
         return s
             .backend
-            .fork_image(image, resources, req.registry_auth.as_ref(), resolvable)
+            .fork_image(
+                image,
+                resources,
+                req.registry_auth.as_ref(),
+                names.as_deref(),
+            )
             .await
             .map_err(|error| {
                 tracing::warn!(image, err = %format!("{error:#}"), "image fork failed");
@@ -889,14 +906,8 @@ async fn resolve_fork_handle(
                 ))
             });
     };
-    let snapshot = pin_source_snapshot(s, src, arrived).await?;
-    // A portable snapshot holds the whole VM, so forking from the pinned
-    // copy needs nothing more of the source.
-    if s.backend.snapshots_are_portable() {
-        drop(source_guard);
-    }
     Ok(s.backend
-        .fork_snapshot(snapshot.path(), resources, resolvable)
+        .fork_snapshot(source.snapshot.path(), resources, names.as_deref())
         .await?)
 }
 
@@ -969,16 +980,26 @@ pub async fn delete_vm(
 ) -> ApiResult<DeleteResponse> {
     let _mutation = begin_mutation(&s).await?;
     crate::lifecycle::abandon_snapshot_store(&s, &vm_id);
+    s.store.update(&vm_id, |r| r.deleting.cancel()).await;
     // Holding the VM's lock waits out a sync or a snapshot of it in flight
     // (a fork holds it only until its snapshot is pinned), and keeps new
     // runs from starting.
     let _vm = lock_vm(&s, &vm_id).await;
-    find_vm(&s, &vm_id).await?;
-    end_active_runs(&s, &vm_id).await?;
-    crate::lifecycle::destroy_vm(&s, &vm_id)
-        .await
-        .map_err(deletion_error)?
-        .ok_or_else(vm_not_found)?;
+    let deleted = async {
+        find_vm(&s, &vm_id).await?;
+        end_active_runs(&s, &vm_id).await?;
+        crate::lifecycle::destroy_vm(&s, &vm_id)
+            .await
+            .map_err(deletion_error)?
+            .ok_or_else(vm_not_found)
+    }
+    .await;
+    if let Err(error) = deleted {
+        s.store
+            .update(&vm_id, |r| r.deleting = CancellationToken::new())
+            .await;
+        return Err(error);
+    }
     Ok(Json(DeleteResponse { deleted: true }))
 }
 
@@ -1219,10 +1240,7 @@ async fn record_resumed(
 ) -> Result<VmHandle, ApiError> {
     let vm_id = vm.vm_id.as_str();
     let mut resumed = vm.clone();
-    resumed.state = VmState::Running;
-    resumed.handle = Some(h.clone());
-    resumed.last_active = std::time::Instant::now();
-    resumed.idle_since = None;
+    resumed.go_live(h.clone());
     if let Err(error) = s
         .snapshots
         .write_manifest(&crate::lifecycle::manifest(&resumed))
@@ -1249,14 +1267,7 @@ async fn record_resumed(
             "record resumed backend VM: {error:#}"
         )));
     }
-    s.store
-        .update(vm_id, |r| {
-            r.state = VmState::Running;
-            r.handle = Some(h.clone());
-            r.last_active = std::time::Instant::now();
-            r.idle_since = None;
-        })
-        .await;
+    s.store.update(vm_id, |r| r.go_live(h.clone())).await;
     crate::lifecycle::publish(s, vm_id).await;
     Ok(h)
 }
@@ -1265,14 +1276,18 @@ async fn record_resumed(
 pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle, ApiError> {
     let vm = find_vm(s, vm_id).await?;
     let original_state = vm.state.clone();
-    let admit = || {
-        crate::admission::acquire_for_resume(
+    let admit = || async {
+        let admitted = crate::admission::acquire_for_resume(
             &s.store,
             &s.total_resources,
             s.config.admission_queue_secs(),
             vm_id,
             &vm.resources,
-        )
+        );
+        tokio::select! {
+            admitted = admitted => admitted.map(drop).map_err(ApiError::from),
+            () = vm.deleting.cancelled() => Err(vm_not_found()),
+        }
     };
     match (&vm.state, vm.handle.clone()) {
         (VmState::Paused, Some(h)) => {
@@ -1282,13 +1297,7 @@ pub async fn ensure_running_handle(s: &AppState, vm_id: &str) -> Result<VmHandle
                     // Only now that the backend call landed is it Running;
                     // until then the reservation keeps it `Pending`, out of
                     // the pressure loop's reach.
-                    s.store
-                        .update(vm_id, |r| {
-                            r.state = VmState::Running;
-                            r.last_active = std::time::Instant::now();
-                            r.idle_since = None;
-                        })
-                        .await;
+                    s.store.update(vm_id, |r| r.go_live(h.clone())).await;
                     crate::lifecycle::publish(s, vm_id).await;
                     Ok(h)
                 }
