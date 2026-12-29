@@ -7,8 +7,9 @@
 //! without being enforced. Here: what a rule is refused for, how the API's
 //! changes to a policy are read, and how a read shows one.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, convert::Infallible, sync::LazyLock};
 
+use policy_match::template::{scan_template, SecretWrite, Token};
 use serde_json::{json, Value};
 
 use super::spec::{Cidr, Network, INTERCEPTED_PORTS};
@@ -308,16 +309,15 @@ fn check_written_values<'v>(
             )));
         }
         let mut filled = None;
-        expand(value, |token| {
-            let request_filled = matches!(
-                token,
-                "domain" | "path" | "method" | "vm_id" | "body" | "arker_api_key"
-            ) || token.starts_with("header:");
-            if request_filled && filled.is_none() {
-                filled = Some(format!("${token}"));
+        let scanned: std::result::Result<(), Infallible> = scan_template(value, |text, token| {
+            let secret = matches!(token, Some(Token::Secret(_)));
+            if token.is_some() && !secret {
+                filled.get_or_insert_with(|| text.to_owned());
             }
-            None
+            // Read on past a secret, whose name may hold a `$`.
+            Ok(secret)
         });
+        scanned.expect("nothing in the scan fails");
         if let Some(token) = filled {
             return Err(unsupported(&token));
         }
@@ -338,44 +338,6 @@ pub fn check_ranks(rules: &BTreeMap<String, PolicyRule>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// `text` with each `$` token replaced by what `value` gives for its name, or
-/// kept as written when it gives nothing, and `$$` read as `$`.
-pub fn expand(text: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        if let Some(after) = after.strip_prefix('$') {
-            out.push('$');
-            rest = after;
-            continue;
-        }
-        let (name, written_len) = after.strip_prefix('{').map_or_else(
-            || {
-                let end = after
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(after.len());
-                (&after[..end], end)
-            },
-            |braced| {
-                braced
-                    .find('}')
-                    .map_or(("", 0), |end| (&braced[..end], end + 2))
-            },
-        );
-        if name.is_empty() {
-            out.push('$');
-            rest = after;
-            continue;
-        }
-        out.push_str(&value(name).unwrap_or_else(|| rest[at..=at + written_len].to_owned()));
-        rest = &after[written_len..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// A change to a VM's policy, as the API's `PolicyUpdate`: each rule or
@@ -488,49 +450,26 @@ impl Change {
     }
 
     /// Refuses `changed`, this change written over `held`, when a rule names a
-    /// secret it does not have. A rule held before the check stays as it is:
-    /// a write to anything else passes, and so does its rewrite sent again as
-    /// held, under its id or anywhere in a list, which renumbers every rule.
+    /// secret it does not have ([`SecretWrite::check`]).
     pub fn check_secrets(&self, held: &Network, changed: &Network) -> Result<()> {
+        let secrets = SecretWrite {
+            held: &held.secrets,
+            named: &self.secrets,
+            left: &changed.secrets,
+        };
         for (id, rule) in &changed.rules {
             let written = self.replacing || self.rules.contains_key(id);
-            let missing = |values: Vec<&String>, refused: &dyn Fn(&String) -> bool| {
-                (values.into_iter().flat_map(|value| secret_names(value)))
-                    .find(|name| !changed.secrets.contains_key(name) && refused(name))
-            };
-            let matched = rule.criteria().headers.values().flatten().collect();
-            if let Some(name) = missing(matched, &|name| written || self.secrets.contains_key(name))
-            {
-                return Err(invalid(format!(
-                    "rule `{id}`: secret `{name}` is not in the VM's `secrets`; a match or token \
-                     can only use a secret the policy holds"
-                )));
-            }
+            // A list renumbers every rule, so its rewrite is resent when any
+            // rule held has it.
             let resent = held.rules.iter().any(|(held_id, stored)| {
                 stored.rewrite() == rule.rewrite() && (self.replacing || held_id == id)
             });
-            let set = rule.rewrite().map(|rewrite| rewrite.headers.values());
-            if let Some(name) = missing(set.into_iter().flatten().collect(), &|name| {
-                (written && !resent) || held.secrets.contains_key(name)
-            }) {
-                return Err(invalid(format!(
-                    "rule `{id}`: secret `{name}` is not in the VM's `secrets`; a rewrite or gate \
-                     would send `${{secret:{name}}}` as written"
-                )));
-            }
+            let matched = rule.criteria().headers.values().flatten();
+            let sent = (rule.rewrite().into_iter()).flat_map(|rewrite| rewrite.headers.values());
+            (secrets.check(id, (written, resent), matched, sent)).map_err(invalid)?;
         }
         Ok(())
     }
-}
-
-/// The secrets `text` names with `${secret:NAME}`.
-fn secret_names(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    expand(text, |token| {
-        names.extend(token.strip_prefix("secret:").map(str::to_owned));
-        None
-    });
-    names
 }
 
 fn merge<V: Clone>(map: &mut BTreeMap<String, V>, changes: &BTreeMap<String, Option<V>>) {
@@ -769,6 +708,23 @@ mod tests {
         assert!(replaced.rules["rule-0"].owner_only());
         assert_eq!(replaced.rules["rule-1"].priority, 100);
         assert_eq!(replaced.secrets, current.secrets);
+    }
+
+    #[test]
+    fn a_secrets_name_is_not_read_as_a_template() {
+        let policy = |value: &str| {
+            written(&json!({
+                "rules": {"r": {"type": "outbound", "priority": 1, "match": {"hosts": ["a.com"]},
+                    "action": {"rewrite": {"headers": {"x": value}}}}},
+                "secrets": {"my$path": "s", "my${secret:X": "s"},
+            }))
+        };
+        assert!(policy("${secret:my$path}").is_ok());
+        assert!(policy("${secret:my${secret:X}").is_ok());
+        assert_eq!(
+            policy("${secret:my$path} $path").unwrap_err(),
+            unsupported("$path")
+        );
     }
 
     #[test]
